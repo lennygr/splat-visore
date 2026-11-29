@@ -3,6 +3,7 @@ import SwiftUI
 
 struct ContentView: View {
     @StateObject private var model = AppModel()
+    @StateObject private var downloader = ModelDownloader()
     @State private var pickerItem: PhotosPickerItem?
 
     @AppStorage("keepFraction") private var keepFraction: Double = 0.5
@@ -12,13 +13,38 @@ struct ContentView: View {
     var body: some View {
         NavigationStack {
             List {
+                Section("Modello SHARP") {
+                    if downloader.isInstalled {
+                        Label("Modello pronto", systemImage: "checkmark.circle")
+                    } else if downloader.isDownloading {
+                        ProgressView(value: downloader.progress) {
+                            Text("Scarico il modello…")
+                        } currentValueLabel: {
+                            Text("\(Int(downloader.progress * 100))% di 2,7 GB")
+                        }
+                        Text("Tieni l'app aperta, meglio con il Wi‑Fi.")
+                            .font(.caption).foregroundStyle(.secondary)
+                    } else {
+                        Button {
+                            downloader.start()
+                        } label: {
+                            Label("Scarica il modello (2,7 GB)", systemImage: "arrow.down.circle")
+                        }
+                        Text("Serve una volta sola. Servono circa 6 GB liberi (download + versione compilata).")
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+                    if let error = downloader.error {
+                        Text(error).font(.callout).foregroundStyle(.red)
+                    }
+                }
+
                 Section {
                     PhotosPicker(selection: $pickerItem,
                                  matching: .images,
                                  preferredItemEncoding: .current) {
                         Label("Scegli una foto", systemImage: "photo.stack")
                     }
-                    .disabled(model.isWorking)
+                    .disabled(model.isWorking || !downloader.isInstalled)
 
                     HStack {
                         if model.isWorking { ProgressView().padding(.trailing, 6) }

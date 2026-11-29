@@ -36,11 +36,10 @@ App iOS: scatti una foto spaziale con la Fotocamera dell'iPhone, l'app ne ricava
 
 ## Il modello SHARP (circa 2,7 GB, non incluso)
 
-Si mette nella cartella dell'app sull'iPhone, senza passare dal PC:
-
-1. Sull'iPhone scarica `sharp.mlpackage` da Hugging Face (`pearsonkyle/Sharp-coreml`), meglio come zip.
-2. App **File** → estrai lo zip → sposta la cartella `sharp.mlpackage` in **Sul mio iPhone › Splat Visore**.
-3. Al primo uso l'app lo compila e lo tiene in cache (il primo avvio è più lento).
+Si scarica **dall'app**: sezione "Modello SHARP" → *Scarica il modello*. Va direttamente in
+Documenti/sharp.mlpackage (da Hugging Face, `pearsonkyle/Sharp-coreml`). Servono circa 6 GB liberi
+(download + versione compilata al primo uso). Tieni l'app aperta durante il download, meglio con il Wi‑Fi.
+Se si interrompe, rilancialo: i file già completi vengono saltati.
 
 Più leggero: la versione float16 (circa metà dimensione, usa meglio il Neural Engine), da convertire con lo script
 `convert.py` dello stesso repository e `--precision float16`, partendo da `apple/ml-sharp`.
