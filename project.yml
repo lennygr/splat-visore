@@ -1,0 +1,52 @@
+name: SplatVisore
+options:
+  bundleIdPrefix: com.leonardo
+  deploymentTarget:
+    iOS: "18.0"
+  createIntermediateGroups: true
+
+packages:
+  MetalSplatter:
+    path: MetalSplatter   # fork locale con la nostra modifica
+
+schemes:
+  SplatVisore:
+    build:
+      targets:
+        SplatVisore: all
+    run:
+      config: Debug
+    archive:
+      config: Release
+
+targets:
+  SplatVisore:
+    type: application
+    platform: iOS
+    sources:
+      - path: SplatVisore
+    dependencies:
+      - package: MetalSplatter
+        product: MetalSplatter
+      - package: MetalSplatter
+        product: SplatIO
+    info:
+      path: SplatVisore/Info.plist
+      properties:
+        CFBundleDisplayName: Splat Visore
+        UILaunchScreen: {}
+        UIRequiresFullScreen: true
+        UIStatusBarHidden: true
+        UIViewControllerBasedStatusBarAppearance: false
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        UIFileSharingEnabled: true
+        LSSupportsOpeningDocumentsInPlace: true
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.leonardo.splatvisore
+        SWIFT_VERSION: "5.0"
+        TARGETED_DEVICE_FAMILY: "1"
+        CODE_SIGN_STYLE: Automatic
+        ENABLE_PREVIEWS: NO

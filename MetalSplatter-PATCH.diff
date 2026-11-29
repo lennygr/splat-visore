@@ -1,0 +1,31 @@
+diff --git a/MetalSplatter/Sources/EncodedSplatPoint.swift b/MetalSplatter/Sources/EncodedSplatPoint.swift
+index 55d2477..ce4063d 100644
+--- a/MetalSplatter/Sources/EncodedSplatPoint.swift
++++ b/MetalSplatter/Sources/EncodedSplatPoint.swift
+@@ -59,6 +59,26 @@ extension EncodedSplatPoint {
+                   covA: PackedHalf3(x: Float16(cov3D[0, 0]), y: Float16(cov3D[0, 1]), z: Float16(cov3D[0, 2])),
+                   covB: PackedHalf3(x: Float16(cov3D[1, 1]), y: Float16(cov3D[1, 2]), z: Float16(cov3D[2, 2])))
+     }
++
++    // [SplatVisore] Aggiunta: costruzione diretta dalla matrice di covarianza.
++    // Serve quando gli splat arrivano già come covarianza (es. dopo una trasformazione
++    // lineare non uniforme, come l'unproiezione di SHARP da NDC a metri): evita di
++    // decomporre la matrice in scala + rotazione per poi ricomporla qui sopra.
++    /// Creates a splat directly from a (symmetric) 3D covariance matrix.
++    /// - Parameters:
++    ///   - position: World-space position
++    ///   - colorSH0: SH degree-0 coefficients (NOT sRGB color)
++    ///   - opacity: Linear opacity (0-1)
++    ///   - covariance: Symmetric 3x3 covariance in world space
++    public init(position: SIMD3<Float>,
++                colorSH0: SIMD3<Float>,
++                opacity: Float,
++                covariance cov3D: simd_float3x3) {
++        self.init(position: MTLPackedFloat3Make(position.x, position.y, position.z),
++                  colorSH0: PackedRGBHalf4(r: Float16(colorSH0.x), g: Float16(colorSH0.y), b: Float16(colorSH0.z), a: Float16(opacity)),
++                  covA: PackedHalf3(x: Float16(cov3D[0, 0]), y: Float16(cov3D[0, 1]), z: Float16(cov3D[0, 2])),
++                  covB: PackedHalf3(x: Float16(cov3D[1, 1]), y: Float16(cov3D[1, 2]), z: Float16(cov3D[2, 2])))
++    }
+ }
+ 
+ // MARK: - Deprecated

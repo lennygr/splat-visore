@@ -1,0 +1,17 @@
+# Componenti di terze parti
+
+## MetalSplatter
+Copyright (c) 2026 Sean Cier — Licenza MIT (vedi `MetalSplatter/LICENSE`).
+Fork locale in `MetalSplatter/`, con una modifica descritta in `MetalSplatter-PATCH.diff`.
+
+## Google Cardboard SDK
+Copyright 2019–2021 Google LLC — Apache License 2.0 (https://www.apache.org/licenses/LICENSE-2.0).
+`SplatVisore/Rendering/CardboardLens.swift` e `Distortion.metal` sono un porting in Swift/Metal di:
+`sdk/lens_distortion.cc`, `sdk/polynomial_radial_distortion.cc`, `sdk/distortion_mesh.cc`,
+`sdk/sensors/neck_model.cc`, `sdk/rendering/ios/metal_distortion_renderer.mm`,
+parametri da `sdk/qrcode/cardboard_v1/cardboard_v1.h` e `sdk/qrcode/ios/sdk.bundle/resolutions.csv`.
+Modifiche: traduzione in Swift, texture array a due strati al posto di due texture.
+
+## SHARP (Apple) — non incluso
+Il modello va scaricato a parte. Licenza Apple Machine Learning Research Model: solo ricerca,
+uso commerciale escluso. Conversione Core ML: pearsonkyle/Sharp-coreml.

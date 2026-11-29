@@ -1,0 +1,10 @@
+.DS_Store
+*.xcodeproj
+build/
+DerivedData/
+Payload/
+*.ipa
+xcodebuild.log
+SplatVisore/Info.plist
+SplatVisore/Models/*.mlpackage
+SplatVisore/Models/*.mlmodelc
