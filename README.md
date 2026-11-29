@@ -25,7 +25,9 @@ App iOS: scatti una foto spaziale con la Fotocamera dell'iPhone, l'app ne ricava
 1. **Compilazione:** a ogni push su `main`, GitHub Actions compila l'app su un Mac di GitHub
    (`.github/workflows/build-ipa.yml`). Repository pubblico = compilazioni gratuite.
    Si può anche avviare a mano: tab **Actions** → *Build IPA* → *Run workflow*.
-2. **Scarica l'IPA:** nella compilazione riuscita, sezione *Artifacts* → `SplatVisore-ipa` (è uno zip che contiene `SplatVisore.ipa`).
+2. **Scarica l'IPA:** link fisso all'ultima build riuscita:
+   https://github.com/lennygr/splat-visore/releases/latest/download/SplatVisore.ipa
+   (in alternativa: tab Actions → compilazione → *Artifacts* → `SplatVisore-ipa`).
 3. **iPhone:** Impostazioni → Privacy e sicurezza → **Modalità sviluppatore** attiva (richiede un riavvio).
 4. **PC Windows:** installa **Sideloadly** (o AltStore), collega l'iPhone col cavo, trascina `SplatVisore.ipa`,
    accedi con il tuo Apple ID gratuito e avvia. Poi sull'iPhone: Impostazioni → Generali → VPN e gestione dispositivi → autorizza il tuo Apple ID.

@@ -7,6 +7,9 @@ on:
     branches: [main]
   workflow_dispatch:
 
+permissions:
+  contents: write   # per pubblicare l'IPA nella release "latest-build"
+
 concurrency:
   group: build-ipa-${{ github.ref }}
   cancel-in-progress: true
@@ -61,6 +64,16 @@ jobs:
           cp -R build/Build/Products/Release-iphoneos/SplatVisore.app Payload/
           zip -qry SplatVisore.ipa Payload
           ls -lh SplatVisore.ipa
+
+      - name: Pubblica l'IPA (link fisso)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete latest-build --yes --cleanup-tag || true
+          gh release create latest-build SplatVisore.ipa \
+            --title "Ultima build" \
+            --notes "Build automatica del commit ${GITHUB_SHA::7}. IPA non firmato: installalo con Sideloadly o AltStore." \
+            --target "$GITHUB_SHA" --latest
 
       - uses: actions/upload-artifact@v4
         with:
