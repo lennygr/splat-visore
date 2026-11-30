@@ -39,7 +39,9 @@ final class SharpModel: @unchecked Sendable {
 
     static func load() async throws -> SharpModel {
         let config = MLModelConfiguration()
-        config.computeUnits = .all
+        // Solo CPU+GPU: con .all la preparazione per il Neural Engine di un modello così grande
+        // al primo avvio durava oltre 30 minuti sull'iPhone 17 Pro senza finire.
+        config.computeUnits = .cpuAndGPU
 
         // 1) Modello incluso nell'app (Xcode compila Models/sharp.mlpackage in sharp.mlmodelc).
         if let url = Bundle.main.url(forResource: "sharp", withExtension: "mlmodelc") {
