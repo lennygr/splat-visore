@@ -26,6 +26,29 @@ enum SharpError: LocalizedError {
     }
 }
 
+/// Su quale processore far girare SHARP (scelta nelle Impostazioni, per provare senza ricompilare).
+enum ComputeChoice: String, CaseIterable, Identifiable {
+    case cpuOnly, cpuAndGPU, all
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .cpuOnly: return "Solo CPU"
+        case .cpuAndGPU: return "CPU + GPU"
+        case .all: return "Neural Engine"
+        }
+    }
+
+    var units: MLComputeUnits {
+        switch self {
+        case .cpuOnly: return .cpuOnly
+        case .cpuAndGPU: return .cpuAndGPU
+        case .all: return .all
+        }
+    }
+}
+
 /// Wrapper del modello Core ML di SHARP (conversione pubblica pearsonkyle/Sharp-coreml).
 /// Ingressi: "image" float32 (1, 3, 1536, 1536) in [0, 1] sRGB; "disparity_factor" (1,) = focale_px / larghezza.
 /// Licenza del modello Apple: solo ricerca, niente uso commerciale.
@@ -62,11 +85,10 @@ final class SharpModel: @unchecked Sendable {
     }
 
     /// Fase 2: carica il modello compilato in memoria.
-    static func load(from url: URL) async throws -> SharpModel {
+    /// Con .all il caricamento sull'iPhone 17 Pro superava i 30 minuti, con .cpuAndGPU i 700 s.
+    static func load(from url: URL, compute: ComputeChoice) async throws -> SharpModel {
         let config = MLModelConfiguration()
-        // Solo CPU+GPU: con .all la preparazione per il Neural Engine di un modello così grande
-        // al primo avvio durava oltre 30 minuti sull'iPhone 17 Pro senza finire.
-        config.computeUnits = .cpuAndGPU
+        config.computeUnits = compute.units
         return SharpModel(model: try await MLModel.load(contentsOf: url, configuration: config))
     }
 

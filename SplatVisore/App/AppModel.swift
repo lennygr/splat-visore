@@ -24,10 +24,11 @@ final class AppModel: ObservableObject {
 
     let device: MTLDevice? = MTLCreateSystemDefaultDevice()
     private var sharp: SharpModel?
+    private var sharpCompute: ComputeChoice?
 
     /// Fase 1: foto -> SHARP -> splat -> salvataggio -> visore.
     /// - Parameter keepFraction: frazione di splat da tenere (meno splat = più fluido).
-    func process(_ item: PhotosPickerItem, keepFraction: Double) async {
+    func process(_ item: PhotosPickerItem, keepFraction: Double, compute: ComputeChoice) async {
         guard let device else { lastError = "Metal non disponibile."; return }
         isWorking = true
         lastError = nil
@@ -57,17 +58,21 @@ final class AppModel: ObservableObject {
             }
 
             var loadSeconds: Double?
-            if sharp == nil {
-                let loadStart = Date()
+            if sharp == nil || sharpCompute != compute {
+                sharp = nil  // libera la memoria del modello caricato con l'altra scelta
+                sharpCompute = nil
                 setPhase("\(kind) 1/3 Preparo il modello (solo la prima volta)…")
                 let url = try await SharpModel.compiledModelURL()
-                setPhase("\(kind) 2/3 Carico il modello in memoria…")
-                sharp = try await SharpModel.load(from: url)
+                setPhase("\(kind) 2/3 Carico il modello (\(compute.label))…" + lastTimeHint("load", compute))
+                let loadStart = Date()
+                sharp = try await SharpModel.load(from: url, compute: compute)
+                sharpCompute = compute
                 loadSeconds = Date().timeIntervalSince(loadStart)
+                saveTime(loadSeconds!, "load", compute)
             }
             guard let model = sharp else { throw SharpError.modelMissing }
 
-            setPhase("3/3 Ricostruisco la scena in 3D…")
+            setPhase("3/3 Ricostruisco la scena in 3D (\(compute.label))…" + lastTimeHint("run", compute))
             let start = Date()
             let settings = GaussianConversion.Settings(keepFraction: Float(keepFraction),
                                                        worldScale: ViewerSettings().worldScale)
@@ -81,6 +86,7 @@ final class AppModel: ObservableObject {
                                                               device: device)
             }.value
             let seconds = Date().timeIntervalSince(start)
+            saveTime(seconds, "run", compute)
 
             let formatter = DateFormatter()
             formatter.dateStyle = .short
@@ -94,7 +100,7 @@ final class AppModel: ObservableObject {
             try SceneStore.save(buffer, meta: meta)
             scenes = SceneStore.list()
 
-            status = String(format: "Fatto in %.0f s: %ld splat.", seconds, buffer.count)
+            status = String(format: "Fatto (%@) in %.0f s: %ld splat.", compute.label, seconds, buffer.count)
             if let loadSeconds {
                 status += String(format: " Modello caricato in %.0f s.", loadSeconds)
             }
@@ -108,6 +114,16 @@ final class AppModel: ObservableObject {
     private func setPhase(_ text: String) {
         status = text
         phaseStart = Date()
+    }
+
+    // Tempi misurati l'ultima volta, per fase e processore: Core ML non dà una percentuale vera.
+    private func saveTime(_ seconds: Double, _ phase: String, _ compute: ComputeChoice) {
+        UserDefaults.standard.set(seconds, forKey: "lastTime.\(phase).\(compute.rawValue)")
+    }
+
+    private func lastTimeHint(_ phase: String, _ compute: ComputeChoice) -> String {
+        let seconds = UserDefaults.standard.double(forKey: "lastTime.\(phase).\(compute.rawValue)")
+        return seconds > 0 ? String(format: " L'ultima volta: %.0f s.", seconds) : ""
     }
 
     func open(_ scene: SavedScene) {

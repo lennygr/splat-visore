@@ -7,6 +7,7 @@ struct ContentView: View {
     @State private var pickerItem: PhotosPickerItem?
 
     @AppStorage("keepFraction") private var keepFraction: Double = 0.5
+    @AppStorage("compute") private var compute: ComputeChoice = .cpuOnly
     @AppStorage("neckModel") private var neckModel: Bool = true
     @AppStorage("renderScale") private var renderScale: Double = 1.0
 
@@ -83,6 +84,12 @@ struct ContentView: View {
                 }
 
                 Section("Impostazioni") {
+                    Picker("Calcolo SHARP", selection: $compute) {
+                        ForEach(ComputeChoice.allCases) { choice in
+                            Text(choice.label).tag(choice)
+                        }
+                    }
+                    .disabled(model.isWorking)
                     Picker("Splat da tenere", selection: $keepFraction) {
                         Text("25%").tag(0.25)
                         Text("50%").tag(0.5)
@@ -102,7 +109,7 @@ struct ContentView: View {
         .onChange(of: pickerItem) { _, item in
             guard let item else { return }
             Task {
-                await model.process(item, keepFraction: keepFraction)
+                await model.process(item, keepFraction: keepFraction, compute: compute)
                 pickerItem = nil
             }
         }
