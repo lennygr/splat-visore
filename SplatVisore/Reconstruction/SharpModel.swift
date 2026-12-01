@@ -37,15 +37,11 @@ final class SharpModel: @unchecked Sendable {
         self.model = model
     }
 
-    static func load() async throws -> SharpModel {
-        let config = MLModelConfiguration()
-        // Solo CPU+GPU: con .all la preparazione per il Neural Engine di un modello così grande
-        // al primo avvio durava oltre 30 minuti sull'iPhone 17 Pro senza finire.
-        config.computeUnits = .cpuAndGPU
-
+    /// Fase 1 (solo la prima volta): compila sharp.mlpackage in sharp.mlmodelc e lo tiene in cache.
+    static func compiledModelURL() async throws -> URL {
         // 1) Modello incluso nell'app (Xcode compila Models/sharp.mlpackage in sharp.mlmodelc).
         if let url = Bundle.main.url(forResource: "sharp", withExtension: "mlmodelc") {
-            return SharpModel(model: try MLModel(contentsOf: url, configuration: config))
+            return url
         }
 
         // 2) Modello copiato in Documenti: lo compiliamo una volta e teniamo la cache.
@@ -54,7 +50,7 @@ final class SharpModel: @unchecked Sendable {
                                  appropriateFor: nil, create: true)
         let cached = support.appendingPathComponent("sharp.mlmodelc")
         if fm.fileExists(atPath: cached.path) {
-            return SharpModel(model: try MLModel(contentsOf: cached, configuration: config))
+            return cached
         }
         let documents = fm.urls(for: .documentDirectory, in: .userDomainMask)[0]
         let package = documents.appendingPathComponent("sharp.mlpackage")
@@ -62,7 +58,16 @@ final class SharpModel: @unchecked Sendable {
         let compiled = try await MLModel.compileModel(at: package)
         try? fm.removeItem(at: cached)
         try fm.moveItem(at: compiled, to: cached)
-        return SharpModel(model: try MLModel(contentsOf: cached, configuration: config))
+        return cached
+    }
+
+    /// Fase 2: carica il modello compilato in memoria.
+    static func load(from url: URL) async throws -> SharpModel {
+        let config = MLModelConfiguration()
+        // Solo CPU+GPU: con .all la preparazione per il Neural Engine di un modello così grande
+        // al primo avvio durava oltre 30 minuti sull'iPhone 17 Pro senza finire.
+        config.computeUnits = .cpuAndGPU
+        return SharpModel(model: try await MLModel.load(contentsOf: url, configuration: config))
     }
 
     func predict(image: CGImage, focalLengthPixels: Double) throws -> SharpOutput {

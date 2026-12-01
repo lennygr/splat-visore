@@ -3,6 +3,7 @@ import Metal
 import MetalSplatter
 import PhotosUI
 import SwiftUI
+import UIKit
 
 /// Scena pronta da mostrare nel visore.
 struct LoadedScene: Identifiable {
@@ -15,6 +16,8 @@ struct LoadedScene: Identifiable {
 final class AppModel: ObservableObject {
     @Published var status: String = "Scegli una foto spaziale (o normale) dalla libreria."
     @Published var isWorking = false
+    /// Inizio della fase in corso: la UI mostra i secondi trascorsi.
+    @Published var phaseStart: Date?
     @Published var lastError: String?
     @Published var scenes: [SavedScene] = SceneStore.list()
     @Published var activeScene: LoadedScene?
@@ -28,10 +31,16 @@ final class AppModel: ObservableObject {
         guard let device else { lastError = "Metal non disponibile."; return }
         isWorking = true
         lastError = nil
-        defer { isWorking = false }
+        // Schermo sempre acceso durante il lavoro: se si blocca, iOS sospende l'app e il calcolo.
+        UIApplication.shared.isIdleTimerDisabled = true
+        defer {
+            isWorking = false
+            phaseStart = nil
+            UIApplication.shared.isIdleTimerDisabled = false
+        }
 
         do {
-            status = "Carico la foto…"
+            setPhase("Carico la foto…")
             guard let data = try await item.loadTransferable(type: Data.self) else {
                 throw SpatialPhotoError.cannotOpen
             }
@@ -39,19 +48,26 @@ final class AppModel: ObservableObject {
                 try SpatialPhotoLoader.load(data: data)
             }.value
 
+            let kind: String
             if photo.isSpatial {
                 let baseline = photo.baselineMeters.map { String(format: "%.1f mm", $0 * 1000) } ?? "n/d"
-                status = "Foto spaziale (baseline \(baseline)). Carico SHARP…"
+                kind = "Foto spaziale (baseline \(baseline))."
             } else {
-                status = "Foto normale. Carico SHARP…"
+                kind = "Foto normale."
             }
 
+            var loadSeconds: Double?
             if sharp == nil {
-                sharp = try await SharpModel.load()
+                let loadStart = Date()
+                setPhase("\(kind) 1/3 Preparo il modello (solo la prima volta)…")
+                let url = try await SharpModel.compiledModelURL()
+                setPhase("\(kind) 2/3 Carico il modello in memoria…")
+                sharp = try await SharpModel.load(from: url)
+                loadSeconds = Date().timeIntervalSince(loadStart)
             }
             guard let model = sharp else { throw SharpError.modelMissing }
 
-            status = "Ricostruisco la scena in 3D (può richiedere un minuto)…"
+            setPhase("3/3 Ricostruisco la scena in 3D…")
             let start = Date()
             let settings = GaussianConversion.Settings(keepFraction: Float(keepFraction),
                                                        worldScale: ViewerSettings().worldScale)
@@ -79,11 +95,19 @@ final class AppModel: ObservableObject {
             scenes = SceneStore.list()
 
             status = String(format: "Fatto in %.0f s: %ld splat.", seconds, buffer.count)
+            if let loadSeconds {
+                status += String(format: " Modello caricato in %.0f s.", loadSeconds)
+            }
             activeScene = LoadedScene(name: meta.name, splats: buffer)
         } catch {
             lastError = error.localizedDescription
-            status = "Errore."
+            status = "Errore durante: \(status)"
         }
+    }
+
+    private func setPhase(_ text: String) {
+        status = text
+        phaseStart = Date()
     }
 
     func open(_ scene: SavedScene) {

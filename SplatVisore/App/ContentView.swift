@@ -49,6 +49,13 @@ struct ContentView: View {
                     HStack {
                         if model.isWorking { ProgressView().padding(.trailing, 6) }
                         Text(model.status).font(.callout)
+                        if model.isWorking, let start = model.phaseStart {
+                            Spacer()
+                            TimelineView(.periodic(from: .now, by: 1)) { context in
+                                Text("\(Int(context.date.timeIntervalSince(start))) s")
+                                    .font(.callout.monospacedDigit()).foregroundStyle(.secondary)
+                            }
+                        }
                     }
                     if let error = model.lastError {
                         Text(error).font(.callout).foregroundStyle(.red)
