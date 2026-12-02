@@ -1,15 +1,18 @@
 import PhotosUI
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct ContentView: View {
     @StateObject private var model = AppModel()
     @StateObject private var downloader = ModelDownloader()
     @State private var pickerItem: PhotosPickerItem?
+    @State private var showImporter = false
 
     @AppStorage("keepFraction") private var keepFraction: Double = 0.5
     @AppStorage("compute") private var compute: ComputeChoice = .cpuOnly
     @AppStorage("neckModel") private var neckModel: Bool = true
     @AppStorage("renderScale") private var renderScale: Double = 1.0
+    @AppStorage("importFlip") private var importFlip: Bool = true
 
     var body: some View {
         NavigationStack {
@@ -65,6 +68,18 @@ struct ContentView: View {
                     }
                 }
 
+                Section("Importa una scena") {
+                    Button {
+                        showImporter = true
+                    } label: {
+                        Label("Importa PLY / SPZ", systemImage: "square.and.arrow.down")
+                    }
+                    .disabled(model.isWorking)
+                    Toggle("Gira la scena (convenzione OpenCV)", isOn: $importFlip)
+                    Text("Da Sapling, Scaniverse o Postshot: esporta lo splat nell'app File, poi importalo qui. Se la scena appare capovolta, cambia l'interruttore e reimporta. Vale anche \"Splat da tenere\" qui sotto.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+
                 Section("Scene salvate") {
                     if model.scenes.isEmpty {
                         Text("Nessuna scena ancora.").foregroundStyle(.secondary)
@@ -113,6 +128,16 @@ struct ContentView: View {
             Task {
                 await model.process(item, keepFraction: keepFraction, compute: compute)
                 pickerItem = nil
+            }
+        }
+        .fileImporter(isPresented: $showImporter, allowedContentTypes: [.data]) { result in
+            switch result {
+            case .success(let url):
+                Task {
+                    await model.importFile(url, keepFraction: keepFraction, flipFromOpenCV: importFlip)
+                }
+            case .failure(let error):
+                model.lastError = error.localizedDescription
             }
         }
         .fullScreenCover(item: $model.activeScene) { scene in

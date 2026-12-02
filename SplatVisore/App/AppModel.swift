@@ -111,6 +111,54 @@ final class AppModel: ObservableObject {
         }
     }
 
+    /// Importa una scena già pronta (PLY/SPZ/.splat) creata da un'altra app e la apre nel visore.
+    func importFile(_ url: URL, keepFraction: Double, flipFromOpenCV: Bool) async {
+        guard let device else { lastError = "Metal non disponibile."; return }
+        isWorking = true
+        lastError = nil
+        defer {
+            isWorking = false
+            phaseStart = nil
+        }
+        let access = url.startAccessingSecurityScopedResource()
+        defer { if access { url.stopAccessingSecurityScopedResource() } }
+
+        do {
+            setPhase("Importo \(url.lastPathComponent)…")
+            // Copia locale: i file di iCloud o di altre app possono non restare leggibili durante il caricamento.
+            let local = FileManager.default.temporaryDirectory
+                .appendingPathComponent(UUID().uuidString)
+                .appendingPathExtension(url.pathExtension)
+            try FileManager.default.copyItem(at: url, to: local)
+            defer { try? FileManager.default.removeItem(at: local) }
+
+            let settings = SplatImporter.Settings(keepFraction: Float(keepFraction),
+                                                  worldScale: ViewerSettings().worldScale,
+                                                  flipFromOpenCV: flipFromOpenCV)
+            let start = Date()
+            let result = try await Task.detached(priority: .userInitiated) {
+                try await SplatImporter.load(url: local, settings: settings, device: device)
+            }.value
+            let seconds = Date().timeIntervalSince(start)
+
+            let meta = SavedScene(id: UUID(),
+                                  name: url.deletingPathExtension().lastPathComponent,
+                                  date: Date(),
+                                  splatCount: result.buffer.count,
+                                  isSpatial: false,
+                                  baselineMeters: nil)
+            try SceneStore.save(result.buffer, meta: meta)
+            scenes = SceneStore.list()
+
+            status = String(format: "Importata in %.0f s: %ld splat%@.", seconds, result.buffer.count,
+                            result.isSharp ? " (file SHARP)" : "")
+            activeScene = LoadedScene(name: meta.name, splats: result.buffer)
+        } catch {
+            lastError = error.localizedDescription
+            status = "Importazione non riuscita."
+        }
+    }
+
     private func setPhase(_ text: String) {
         status = text
         phaseStart = Date()
