@@ -21,7 +21,7 @@ struct ContentView: View {
                         ProgressView(value: downloader.progress) {
                             Text("Scarico il modello…")
                         } currentValueLabel: {
-                            Text("\(Int(downloader.progress * 100))% di 2,7 GB")
+                            Text("\(Int(downloader.progress * 100))% di 1,3 GB")
                         }
                         Text("Tieni l'app aperta, meglio con il Wi‑Fi.")
                             .font(.caption).foregroundStyle(.secondary)
@@ -29,9 +29,9 @@ struct ContentView: View {
                         Button {
                             downloader.start()
                         } label: {
-                            Label("Scarica il modello (2,7 GB)", systemImage: "arrow.down.circle")
+                            Label("Scarica il modello (1,3 GB)", systemImage: "arrow.down.circle")
                         }
-                        Text("Serve una volta sola. Servono circa 6 GB liberi (download + versione compilata).")
+                        Text("Serve una volta sola. Servono circa 3 GB liberi. Cancella il vecchio modello da 2,7 GB e libera circa 5 GB.")
                             .font(.caption).foregroundStyle(.secondary)
                     }
                     if let error = downloader.error {
@@ -53,7 +53,9 @@ struct ContentView: View {
                         if model.isWorking, let start = model.phaseStart {
                             Spacer()
                             TimelineView(.periodic(from: .now, by: 1)) { context in
-                                Text("\(Int(context.date.timeIntervalSince(start))) s")
+                                // min:s, senza separatore delle migliaia ("26.737 s" sembrava 26 secondi).
+                                let s = Int(context.date.timeIntervalSince(start))
+                                Text(verbatim: s < 60 ? "\(s) s" : String(format: "%d:%02d", s / 60, s % 60))
                                     .font(.callout.monospacedDigit()).foregroundStyle(.secondary)
                             }
                         }

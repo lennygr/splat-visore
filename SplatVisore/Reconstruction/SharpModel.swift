@@ -19,7 +19,7 @@ enum SharpError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .modelMissing:
-            return "Modello SHARP non trovato. Mettilo nel progetto (Models/sharp.mlpackage) oppure copia sharp.mlpackage nella cartella Documenti dell'app (app File o Finder)."
+            return "Modello SHARP non trovato. Scaricalo dalla sezione \"Modello SHARP\"."
         case .badOutput(let detail):
             return "Uscita del modello inattesa: \(detail)"
         }
@@ -49,11 +49,14 @@ enum ComputeChoice: String, CaseIterable, Identifiable {
     }
 }
 
-/// Wrapper del modello Core ML di SHARP (conversione pubblica pearsonkyle/Sharp-coreml).
-/// Ingressi: "image" float32 (1, 3, 1536, 1536) in [0, 1] sRGB; "disparity_factor" (1,) = focale_px / larghezza.
+/// Wrapper del modello Core ML di SHARP (conversione FP16 kellyxiaowei/openreshoot-sharp-coreml).
+/// Ingressi attesi come in pearsonkyle/Sharp-coreml: "image" (1, 3, 1536, 1536) in [0, 1] sRGB e
+/// "disparity_factor" (1,) = focale_px / larghezza. I nomi e i tipi di questa conversione non sono
+/// documentati: li leggiamo dal modello (multiarray float32/float16 oppure immagine) e, se non tornano,
+/// l'errore elenca ingressi e uscite reali.
 /// Licenza del modello Apple: solo ricerca, niente uso commerciale.
 final class SharpModel: @unchecked Sendable {
-    static let inputSize = 1536
+    static let name = "sharp16"
     private let model: MLModel
 
     private init(model: MLModel) {
@@ -63,7 +66,7 @@ final class SharpModel: @unchecked Sendable {
     /// Fase 1 (solo la prima volta): compila sharp.mlpackage in sharp.mlmodelc e lo tiene in cache.
     static func compiledModelURL() async throws -> URL {
         // 1) Modello incluso nell'app (Xcode compila Models/sharp.mlpackage in sharp.mlmodelc).
-        if let url = Bundle.main.url(forResource: "sharp", withExtension: "mlmodelc") {
+        if let url = Bundle.main.url(forResource: name, withExtension: "mlmodelc") {
             return url
         }
 
@@ -71,12 +74,12 @@ final class SharpModel: @unchecked Sendable {
         let fm = FileManager.default
         let support = try fm.url(for: .applicationSupportDirectory, in: .userDomainMask,
                                  appropriateFor: nil, create: true)
-        let cached = support.appendingPathComponent("sharp.mlmodelc")
+        let cached = support.appendingPathComponent("\(name).mlmodelc")
         if fm.fileExists(atPath: cached.path) {
             return cached
         }
         let documents = fm.urls(for: .documentDirectory, in: .userDomainMask)[0]
-        let package = documents.appendingPathComponent("sharp.mlpackage")
+        let package = documents.appendingPathComponent("\(name).mlpackage")
         guard fm.fileExists(atPath: package.path) else { throw SharpError.modelMissing }
         let compiled = try await MLModel.compileModel(at: package)
         try? fm.removeItem(at: cached)
@@ -92,16 +95,48 @@ final class SharpModel: @unchecked Sendable {
         return SharpModel(model: try await MLModel.load(contentsOf: url, configuration: config))
     }
 
-    func predict(image: CGImage, focalLengthPixels: Double) throws -> SharpOutput {
-        let input = try Self.makeImageInput(image)
-        let disparity = try MLMultiArray(shape: [1], dataType: .float32)
-        // Stessa formula di ml-sharp: disparity_factor = f_px / larghezza dell'immagine originale.
-        disparity[0] = NSNumber(value: Float(focalLengthPixels / Double(image.width)))
+    /// Ingressi e uscite reali del modello, per capire subito se non corrispondono.
+    var interfaceSummary: String {
+        func describe(_ f: MLFeatureDescription) -> String {
+            if let m = f.multiArrayConstraint {
+                let type: String
+                switch m.dataType {
+                case .float32: type = "float32"
+                case .float16: type = "float16"
+                case .double: type = "double"
+                case .int32: type = "int32"
+                default: type = "tipo \(m.dataType.rawValue)"
+                }
+                return "\(f.name) \(m.shape.map { $0.intValue }) \(type)"
+            }
+            if let i = f.imageConstraint { return "\(f.name) immagine \(i.pixelsWide)x\(i.pixelsHigh)" }
+            return "\(f.name) tipo \(f.type.rawValue)"
+        }
+        let d = model.modelDescription
+        let inputs = d.inputDescriptionsByName.values.map(describe).sorted().joined(separator: ", ")
+        let outputs = d.outputDescriptionsByName.values.map(describe).sorted().joined(separator: ", ")
+        return "Ingressi: \(inputs). Uscite: \(outputs)."
+    }
 
-        let provider = try MLDictionaryFeatureProvider(dictionary: [
-            "image": MLFeatureValue(multiArray: input),
-            "disparity_factor": MLFeatureValue(multiArray: disparity),
-        ])
+    func predict(image: CGImage, focalLengthPixels: Double) throws -> SharpOutput {
+        let inputs = model.modelDescription.inputDescriptionsByName
+        let imageName: String? = inputs["image"] != nil ? "image" : inputs.first(where: { entry in
+            entry.value.type == .image || entry.value.multiArrayConstraint?.shape.count == 4
+        })?.key
+        guard let imageName, let imageDescription = inputs[imageName] else {
+            throw SharpError.badOutput("ingresso immagine non trovato. \(interfaceSummary)")
+        }
+        var features: [String: MLFeatureValue] = [
+            imageName: try Self.makeImageFeature(image, description: imageDescription, summary: interfaceSummary),
+        ]
+        // Stessa formula di ml-sharp: disparity_factor = f_px / larghezza dell'immagine originale.
+        if let name = inputs.keys.first(where: { $0 != imageName }), let constraint = inputs[name]?.multiArrayConstraint {
+            let disparity = try MLMultiArray(shape: constraint.shape, dataType: constraint.dataType)
+            disparity[0] = NSNumber(value: focalLengthPixels / Double(image.width))
+            features[name] = MLFeatureValue(multiArray: disparity)
+        }
+
+        let provider = try MLDictionaryFeatureProvider(dictionary: features)
         let result = try model.prediction(from: provider)
 
         func output(_ exact: String, _ keywords: [String]) throws -> MLMultiArray {
@@ -111,7 +146,7 @@ final class SharpModel: @unchecked Sendable {
                 if keywords.contains(where: { lower.contains($0) }),
                    let a = result.featureValue(for: name)?.multiArrayValue { return a }
             }
-            throw SharpError.badOutput("manca \(exact) (uscite: \(result.featureNames.sorted()))")
+            throw SharpError.badOutput("manca \(exact). \(interfaceSummary)")
         }
 
         let means = try Self.read(try output("mean_vectors_3d_positions", ["mean", "position", "xyz"]), components: 3)
@@ -130,34 +165,58 @@ final class SharpModel: @unchecked Sendable {
 
     // MARK: - Preprocessing
 
-    /// Ridimensiona (stirando, come ml-sharp) a 1536×1536 in sRGB e scrive in CHW float32 [0,1].
-    private static func makeImageInput(_ image: CGImage) throws -> MLMultiArray {
-        let size = inputSize
+    /// Ridimensiona (stirando, come ml-sharp) alla misura del modello, in sRGB.
+    private static func resize(_ image: CGImage, width: Int, height: Int) throws -> CGContext {
         guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
-              let context = CGContext(data: nil, width: size, height: size, bitsPerComponent: 8,
-                                      bytesPerRow: size * 4, space: colorSpace,
+              let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
+                                      bytesPerRow: width * 4, space: colorSpace,
                                       bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)
         else { throw SharpError.badOutput("contesto grafico") }
         context.interpolationQuality = .high
-        context.draw(image, in: CGRect(x: 0, y: 0, width: size, height: size))
+        context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+        return context
+    }
+
+    /// Ingresso immagine: tipo immagine Core ML, oppure multiarray CHW float32/float16 in [0,1].
+    private static func makeImageFeature(_ image: CGImage, description: MLFeatureDescription,
+                                         summary: String) throws -> MLFeatureValue {
+        if let constraint = description.imageConstraint {
+            let context = try resize(image, width: constraint.pixelsWide, height: constraint.pixelsHigh)
+            guard let resized = context.makeImage() else { throw SharpError.badOutput("immagine") }
+            return try MLFeatureValue(cgImage: resized, constraint: constraint, options: nil)
+        }
+        guard let constraint = description.multiArrayConstraint, constraint.shape.count == 4,
+              constraint.dataType == .float32 || constraint.dataType == .float16 else {
+            throw SharpError.badOutput("ingresso immagine non gestito. \(summary)")
+        }
+        let height = constraint.shape[2].intValue
+        let width = constraint.shape[3].intValue
+        let context = try resize(image, width: width, height: height)
         guard let pixels = context.data?.assumingMemoryBound(to: UInt8.self) else {
             throw SharpError.badOutput("pixel")
         }
 
-        let array = try MLMultiArray(shape: [1, 3, NSNumber(value: size), NSNumber(value: size)], dataType: .float32)
+        let array = try MLMultiArray(shape: constraint.shape, dataType: constraint.dataType)
         let strides = array.strides.map { $0.intValue }
-        let out = array.dataPointer.assumingMemoryBound(to: Float.self)
         let inv: Float = 1.0 / 255.0
-        for y in 0..<size {
-            for x in 0..<size {
-                let p = (y * size + x) * 4
-                let base = y * strides[2] + x * strides[3]
-                out[base] = Float(pixels[p]) * inv
-                out[base + strides[1]] = Float(pixels[p + 1]) * inv
-                out[base + 2 * strides[1]] = Float(pixels[p + 2]) * inv
+        func fill<T>(_ type: T.Type, _ convert: (Float) -> T) {
+            let out = array.dataPointer.assumingMemoryBound(to: T.self)
+            for y in 0..<height {
+                for x in 0..<width {
+                    let p = (y * width + x) * 4
+                    let base = y * strides[2] + x * strides[3]
+                    out[base] = convert(Float(pixels[p]) * inv)
+                    out[base + strides[1]] = convert(Float(pixels[p + 1]) * inv)
+                    out[base + 2 * strides[1]] = convert(Float(pixels[p + 2]) * inv)
+                }
             }
         }
-        return array
+        if constraint.dataType == .float16 {
+            fill(Float16.self) { Float16($0) }
+        } else {
+            fill(Float.self) { $0 }
+        }
+        return MLFeatureValue(multiArray: array)
     }
 
     // MARK: - Lettura tensori (rispetta strides e tipo)

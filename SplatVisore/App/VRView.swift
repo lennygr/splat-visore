@@ -47,6 +47,7 @@ struct VRView: UIViewRepresentable {
 
         func start(view: MTKView, scene: LoadedScene, settings: ViewerSettings) {
             UIApplication.shared.isIdleTimerDisabled = true
+            Orientation.lock(.landscape)
             tracker.start()
             guard let device = MTLCreateSystemDefaultDevice() else { return }
             Task { @MainActor in
@@ -68,6 +69,7 @@ struct VRView: UIViewRepresentable {
         func stop() {
             tracker.stop()
             UIApplication.shared.isIdleTimerDisabled = false
+            Orientation.lock(.portrait)
         }
 
         @objc func recenter() {

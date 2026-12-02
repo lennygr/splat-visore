@@ -1,9 +1,11 @@
 import Foundation
 import UIKit
 
-/// Scarica il modello SHARP (Core ML, ~2,7 GB) da Hugging Face direttamente nella cartella
-/// Documenti dell'app: Documenti/sharp.mlpackage. Così non serve né un Mac né il PC.
-/// File e dimensioni presi dall'API di Hugging Face (pearsonkyle/Sharp-coreml).
+/// Scarica il modello SHARP (Core ML, FP16, ~1,3 GB) da Hugging Face direttamente nella cartella
+/// Documenti dell'app: Documenti/sharp16.mlpackage. Così non serve né un Mac né il PC.
+/// File e dimensioni presi dall'API di Hugging Face (kellyxiaowei/openreshoot-sharp-coreml).
+/// v5: sostituisce la versione FP32 da 2,7 GB (pearsonkyle/Sharp-coreml), che sull'iPhone 17 Pro
+/// non finiva mai di caricarsi (GPU, Neural Engine) o dava errore -4 (solo CPU).
 @MainActor
 final class ModelDownloader: ObservableObject {
     struct Item {
@@ -23,17 +25,28 @@ final class ModelDownloader: ObservableObject {
         }
     }
 
-    static let baseURL = URL(string: "https://huggingface.co/pearsonkyle/Sharp-coreml/resolve/main/sharp.mlpackage/")!
+    static let baseURL = URL(string: "https://huggingface.co/kellyxiaowei/openreshoot-sharp-coreml/resolve/main/SHARP.mlpackage/")!
     static let items = [
         Item(path: "Manifest.json", size: 617),
-        Item(path: "Data/com.apple.CoreML/model.mlmodel", size: 938_769),
-        Item(path: "Data/com.apple.CoreML/weights/weight.bin", size: 2_672_576_384),
+        Item(path: "Data/com.apple.CoreML/model.mlmodel", size: 1_019_167),
+        Item(path: "Data/com.apple.CoreML/weights/weight.bin", size: 1_322_157_376),
     ]
     static var totalBytes: Int64 { items.reduce(0) { $0 + $1.size } }
 
     static var packageURL: URL {
         FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("sharp.mlpackage", isDirectory: true)
+            .appendingPathComponent("\(SharpModel.name).mlpackage", isDirectory: true)
+    }
+
+    /// Cancella il vecchio modello FP32 (download + versione compilata, ~5,4 GB) dalla memoria dell'app.
+    static func removeLegacyModel() {
+        let fm = FileManager.default
+        let documents = fm.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        try? fm.removeItem(at: documents.appendingPathComponent("sharp.mlpackage"))
+        if let support = try? fm.url(for: .applicationSupportDirectory, in: .userDomainMask,
+                                     appropriateFor: nil, create: false) {
+            try? fm.removeItem(at: support.appendingPathComponent("sharp.mlmodelc"))
+        }
     }
 
     @Published private(set) var progress: Double = 0
@@ -45,10 +58,10 @@ final class ModelDownloader: ObservableObject {
 
     /// Modello disponibile: incluso nell'app, già compilato in cache, oppure scaricato per intero.
     static func checkInstalled() -> Bool {
-        if Bundle.main.url(forResource: "sharp", withExtension: "mlmodelc") != nil { return true }
+        if Bundle.main.url(forResource: SharpModel.name, withExtension: "mlmodelc") != nil { return true }
         if let support = try? FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask,
                                                       appropriateFor: nil, create: false),
-           FileManager.default.fileExists(atPath: support.appendingPathComponent("sharp.mlmodelc").path) {
+           FileManager.default.fileExists(atPath: support.appendingPathComponent("\(SharpModel.name).mlmodelc").path) {
             return true
         }
         return items.allSatisfy { fileSize(packageURL.appendingPathComponent($0.path)) == $0.size }
@@ -66,6 +79,7 @@ final class ModelDownloader: ObservableObject {
         UIApplication.shared.isIdleTimerDisabled = true
         Task {
             do {
+                Self.removeLegacyModel()
                 try await downloadAll()
             } catch {
                 self.error = error.localizedDescription
