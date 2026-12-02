@@ -79,17 +79,57 @@ final class DepthModel: @unchecked Sendable {
         return target
     }
 
+    /// Il modello di Apple accetta solo 518×392 (orizzontale): le foto verticali vengono
+    /// ruotate di 90° prima del calcolo e la profondità viene ruotata indietro, invece di schiacciarle.
     func predict(_ image: CGImage) throws -> DepthMap {
         let (w, h) = inputSize(for: image)
-        let buffer = try makePixelBuffer(image, width: w, height: h)
+        let rotate = (image.height > image.width) != (h > w)
+        let (sw, sh) = rotate ? (h, w) : (w, h)   // la foto nel suo verso
+        let rgba = try Self.rgbaPixels(image, width: sw, height: sh)
+        let buffer = try makePixelBuffer(rgba, sourceWidth: sw, sourceHeight: sh, width: w, height: h, rotate: rotate)
         let input = try MLDictionaryFeatureProvider(dictionary: [inputName: MLFeatureValue(pixelBuffer: buffer)])
         let output = try model.prediction(from: input)
         guard let value = output.featureValue(for: outputName) else {
             throw DepthError.badOutput("manca \"\(outputName)\"")
         }
-        if let pixels = value.imageBufferValue { return try Self.read(pixels) }
-        if let array = value.multiArrayValue { return try Self.read(array) }
-        throw DepthError.badOutput("tipo \(value.type.rawValue)")
+        let map: DepthMap
+        if let pixels = value.imageBufferValue {
+            map = try Self.read(pixels)
+        } else if let array = value.multiArrayValue {
+            map = try Self.read(array)
+        } else {
+            throw DepthError.badOutput("tipo \(value.type.rawValue)")
+        }
+        return rotate ? Self.rotateBack(map) : map
+    }
+
+    /// Inverso della rotazione d'ingresso: (x, y) orizzontale -> (c = y, r = W-1-x) verticale.
+    private static func rotateBack(_ map: DepthMap) -> DepthMap {
+        let w = map.height   // larghezza della foto verticale
+        let h = map.width
+        var values = [Float](repeating: 0, count: w * h)
+        for r in 0..<h {
+            for c in 0..<w {
+                values[r * w + c] = map.values[c * map.width + (h - 1 - r)]
+            }
+        }
+        return DepthMap(values: values, width: w, height: h)
+    }
+
+    /// Pixel RGBA (8 bit, sRGB) della foto ridimensionata, dalla riga in alto.
+    private static func rgbaPixels(_ image: CGImage, width: Int, height: Int) throws -> [UInt8] {
+        var data = [UInt8](repeating: 0, count: width * height * 4)
+        let ok = data.withUnsafeMutableBytes { raw -> Bool in
+            guard let context = CGContext(data: raw.baseAddress, width: width, height: height,
+                                          bitsPerComponent: 8, bytesPerRow: width * 4,
+                                          space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                          bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return false }
+            context.interpolationQuality = .high
+            context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+            return true
+        }
+        guard ok else { throw DepthError.badModel("contesto grafico non creato") }
+        return data
     }
 
     /// Dimensione d'ingresso: 518×686 (o 686×518) se il modello la accetta, così si
@@ -118,26 +158,33 @@ final class DepthModel: @unchecked Sendable {
         return (constraint.pixelsWide, constraint.pixelsHigh)
     }
 
-    private func makePixelBuffer(_ image: CGImage, width: Int, height: Int) throws -> CVPixelBuffer {
-        let format = constraint.pixelFormatType == kCVPixelFormatType_32ARGB
-            ? kCVPixelFormatType_32ARGB : kCVPixelFormatType_32BGRA
+    /// Copia i pixel nel buffer d'ingresso; con `rotate` la foto verticale (sourceWidth×sourceHeight)
+    /// diventa orizzontale: il pixel (c, r) va in (x = sourceHeight-1-r, y = c).
+    private func makePixelBuffer(_ rgba: [UInt8], sourceWidth sw: Int, sourceHeight sh: Int,
+                                 width: Int, height: Int, rotate: Bool) throws -> CVPixelBuffer {
+        let argb = constraint.pixelFormatType == kCVPixelFormatType_32ARGB
+        let format = argb ? kCVPixelFormatType_32ARGB : kCVPixelFormatType_32BGRA
         var buffer: CVPixelBuffer?
         let attrs: [CFString: Any] = [kCVPixelBufferIOSurfacePropertiesKey: [:]]
         CVPixelBufferCreate(kCFAllocatorDefault, width, height, format, attrs as CFDictionary, &buffer)
         guard let buffer else { throw DepthError.badModel("pixel buffer non creato") }
         CVPixelBufferLockBaseAddress(buffer, [])
         defer { CVPixelBufferUnlockBaseAddress(buffer, []) }
-        let byteOrder = format == kCVPixelFormatType_32ARGB
-            ? CGBitmapInfo.byteOrder32Big.rawValue : CGBitmapInfo.byteOrder32Little.rawValue
-        guard let context = CGContext(data: CVPixelBufferGetBaseAddress(buffer),
-                                      width: width, height: height, bitsPerComponent: 8,
-                                      bytesPerRow: CVPixelBufferGetBytesPerRow(buffer),
-                                      space: CGColorSpace(name: CGColorSpace.sRGB)!,
-                                      bitmapInfo: CGImageAlphaInfo.premultipliedFirst.rawValue | byteOrder) else {
-            throw DepthError.badModel("contesto grafico non creato")
+        guard let base = CVPixelBufferGetBaseAddress(buffer) else { throw DepthError.badModel("buffer vuoto") }
+        let rowBytes = CVPixelBufferGetBytesPerRow(buffer)
+        for y in 0..<height {
+            let row = base.advanced(by: y * rowBytes).assumingMemoryBound(to: UInt8.self)
+            for x in 0..<width {
+                let (c, r) = rotate ? (y, sh - 1 - x) : (x, y)
+                let s = (r * sw + c) * 4
+                let red = rgba[s], green = rgba[s + 1], blue = rgba[s + 2]
+                if argb {
+                    row[x * 4] = 255; row[x * 4 + 1] = red; row[x * 4 + 2] = green; row[x * 4 + 3] = blue
+                } else {
+                    row[x * 4] = blue; row[x * 4 + 1] = green; row[x * 4 + 2] = red; row[x * 4 + 3] = 255
+                }
+            }
         }
-        context.interpolationQuality = .high
-        context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
         return buffer
     }
 
