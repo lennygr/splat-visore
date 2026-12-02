@@ -58,15 +58,18 @@ enum SplatImporter {
         let flip = settings.flipFromOpenCV
             ? simd_quatf(angle: .pi, axis: SIMD3<Float>(1, 0, 0))
             : simd_quatf(ix: 0, iy: 0, iz: 0, r: 1)
-        let keepPerThousand = Int((min(max(settings.keepFraction, 0.01), 1) * 1000).rounded())
+        // Si scartano gli splat meno importanti (volume × opacità), come in GaussianConversion.
+        // Scartarli a blocchi lasciava strisce orizzontali: nei PLY di SHARP sono in ordine di riga.
+        let threshold = importanceThreshold(points, keepFraction: settings.keepFraction)
         let minOpacity: Float = 1.0 / 255.0
 
         let buffer = try MetalBuffer<EncodedSplatPoint>(device: device, capacity: points.count)
         var written = 0
-        for (i, p) in points.enumerated() {
-            if i % 1000 >= keepPerThousand { continue }
+        for p in points {
             let opacity = p.opacity.asLinearFloat
             if !(opacity >= minOpacity) { continue }
+            let scale = p.scale.asLinearFloat
+            if scale.x * scale.y * scale.z * opacity < threshold { continue }
             let length = simd_length(p.rotation.vector)
             if !(length > 1e-8) { continue }
 
@@ -74,13 +77,30 @@ enum SplatImporter {
             buffer.values[written] = EncodedSplatPoint(position: axes * (p.position - center) * s,
                                                        colorSH0: p.color.sh0,
                                                        opacity: min(opacity, 1),
-                                                       scale: p.scale.asLinearFloat * s,
+                                                       scale: scale * s,
                                                        rotation: rotation)
             written += 1
         }
         guard written > 0 else { throw ImportError.empty }
         buffer.count = written
         return Result(buffer: buffer, isSharp: isSharp)
+    }
+
+    /// Soglia di importanza per tenere circa `keepFraction` degli splat (stima su un campione).
+    private static func importanceThreshold(_ points: [SplatPoint], keepFraction: Float) -> Float {
+        guard keepFraction < 0.999 else { return -.infinity }
+        let step = max(1, points.count / 200_000)
+        var sample: [Float] = []
+        sample.reserveCapacity(points.count / step + 1)
+        var i = 0
+        while i < points.count {
+            let scale = points[i].scale.asLinearFloat
+            sample.append(scale.x * scale.y * scale.z * points[i].opacity.asLinearFloat)
+            i += step
+        }
+        sample.sort()
+        let index = Int(Float(sample.count - 1) * (1 - max(0.01, keepFraction)))
+        return sample[max(0, min(sample.count - 1, index))]
     }
 
     /// Intestazione testuale del PLY (fino a "end_header").
