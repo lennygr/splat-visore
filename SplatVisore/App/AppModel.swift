@@ -12,6 +12,23 @@ struct LoadedScene: Identifiable {
     let splats: MetalBuffer<EncodedSplatPoint>
 }
 
+/// Come ricostruire la scena da una foto.
+enum ReconMethod: String, CaseIterable, Identifiable {
+    /// Depth Anything V2 Small (Apache 2.0): leggero, incluso nell'app, usabile in un'app in vendita.
+    case depth
+    /// SHARP di Apple: qualità migliore, ma licenza di sola ricerca e modello da scaricare.
+    case sharp
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .depth: return "Profondità (veloce)"
+        case .sharp: return "SHARP (solo ricerca)"
+        }
+    }
+}
+
 @MainActor
 final class AppModel: ObservableObject {
     @Published var status: String = "Scegli una foto spaziale (o normale) dalla libreria."
@@ -25,6 +42,70 @@ final class AppModel: ObservableObject {
     let device: MTLDevice? = MTLCreateSystemDefaultDevice()
     private var sharp: SharpModel?
     private var sharpCompute: ComputeChoice?
+    private var depthModel: DepthModel?
+
+    /// Foto -> Depth Anything -> una gaussiana per pixel -> salvataggio -> visore.
+    func processDepth(_ item: PhotosPickerItem, scene: DepthSplats.Scene) async {
+        guard let device else { lastError = "Metal non disponibile."; return }
+        isWorking = true
+        lastError = nil
+        UIApplication.shared.isIdleTimerDisabled = true
+        defer {
+            isWorking = false
+            phaseStart = nil
+            UIApplication.shared.isIdleTimerDisabled = false
+        }
+
+        do {
+            setPhase("Carico la foto…")
+            guard let data = try await item.loadTransferable(type: Data.self) else {
+                throw SpatialPhotoError.cannotOpen
+            }
+            let photo = try await Task.detached(priority: .userInitiated) {
+                try SpatialPhotoLoader.load(data: data)
+            }.value
+
+            if depthModel == nil {
+                setPhase("1/2 Carico il modello di profondità…")
+                depthModel = try await Task.detached(priority: .userInitiated) {
+                    try DepthModel.load()
+                }.value
+            }
+            guard let depthModel else { throw DepthModel.DepthError.missing }
+
+            setPhase("2/2 Calcolo la profondità e creo la scena…")
+            let start = Date()
+            let settings = DepthSplats.Settings(scene: scene, worldScale: ViewerSettings().worldScale)
+            let buffer = try await Task.detached(priority: .userInitiated) {
+                let depth = try depthModel.predict(photo.image)
+                return try DepthSplats.makeSplatBuffer(image: photo.image,
+                                                       focalLengthPixels: photo.focalLengthPixels,
+                                                       depth: depth,
+                                                       settings: settings,
+                                                       device: device)
+            }.value
+            let seconds = Date().timeIntervalSince(start)
+
+            let formatter = DateFormatter()
+            formatter.dateStyle = .short
+            formatter.timeStyle = .short
+            let meta = SavedScene(id: UUID(),
+                                  name: "Foto 3D \(formatter.string(from: Date()))",
+                                  date: Date(),
+                                  splatCount: buffer.count,
+                                  isSpatial: photo.isSpatial,
+                                  baselineMeters: photo.baselineMeters)
+            try SceneStore.save(buffer, meta: meta)
+            scenes = SceneStore.list()
+
+            status = String(format: "Fatto in %.1f s: %ld splat (profondità, %@).",
+                            seconds, buffer.count, scene.label)
+            activeScene = LoadedScene(name: meta.name, splats: buffer)
+        } catch {
+            lastError = error.localizedDescription
+            status = "Errore durante: \(status)"
+        }
+    }
 
     /// Fase 1: foto -> SHARP -> splat -> salvataggio -> visore.
     /// - Parameter keepFraction: frazione di splat da tenere (meno splat = più fluido).

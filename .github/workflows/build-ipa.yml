@@ -31,6 +31,20 @@ jobs:
           xcodebuild -version
           swift --version
 
+      - name: Scarica il modello di profondità (Depth Anything V2 Small, Apache 2.0)
+        run: |
+          python3 -m venv /tmp/hf
+          /tmp/hf/bin/pip install -q huggingface_hub
+          /tmp/hf/bin/python - <<'EOF'
+          from huggingface_hub import snapshot_download
+          snapshot_download(repo_id="apple/coreml-depth-anything-v2-small",
+                            allow_patterns=["DepthAnythingV2SmallF16.mlpackage/*"],
+                            local_dir="SplatVisore/Models")
+          EOF
+          rm -rf SplatVisore/Models/.cache
+          find SplatVisore/Models -type f | head -20
+          du -sh SplatVisore/Models/DepthAnythingV2SmallF16.mlpackage
+
       - name: Genera il progetto (XcodeGen)
         run: |
           brew install xcodegen

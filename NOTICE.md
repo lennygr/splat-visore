@@ -12,6 +12,11 @@ Copyright 2019–2021 Google LLC — Apache License 2.0 (https://www.apache.org/
 parametri da `sdk/qrcode/cardboard_v1/cardboard_v1.h` e `sdk/qrcode/ios/sdk.bundle/resolutions.csv`.
 Modifiche: traduzione in Swift, texture array a due strati al posto di due texture.
 
+## Depth Anything V2 Small — incluso
+Modello di Lihe Yang et al., conversione Core ML di Apple (apple/coreml-depth-anything-v2-small),
+Apache License 2.0 (https://www.apache.org/licenses/LICENSE-2.0). Scaricato durante la build
+in `SplatVisore/Models/DepthAnythingV2SmallF16.mlpackage`, senza modifiche.
+
 ## SHARP (Apple) — non incluso
 Il modello va scaricato a parte. Licenza Apple Machine Learning Research Model: solo ricerca,
 uso commerciale escluso. Conversione Core ML: pearsonkyle/Sharp-coreml.

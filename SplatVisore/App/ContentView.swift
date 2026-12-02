@@ -13,6 +13,8 @@ struct ContentView: View {
     @AppStorage("neckModel") private var neckModel: Bool = true
     @AppStorage("renderScale") private var renderScale: Double = 1.0
     @AppStorage("importFlip") private var importFlip: Bool = true
+    @AppStorage("method") private var method: ReconMethod = .depth
+    @AppStorage("depthScene") private var depthScene: DepthSplats.Scene = .mixed
 
     var body: some View {
         NavigationStack {
@@ -43,12 +45,26 @@ struct ContentView: View {
                 }
 
                 Section {
+                    Picker("Ricostruzione", selection: $method) {
+                        ForEach(ReconMethod.allCases) { choice in
+                            Text(choice.label).tag(choice)
+                        }
+                    }
+                    .disabled(model.isWorking)
+                    if method == .depth {
+                        Picker("Ambiente", selection: $depthScene) {
+                            ForEach(DepthSplats.Scene.allCases) { scene in
+                                Text(scene.label).tag(scene)
+                            }
+                        }
+                        .disabled(model.isWorking)
+                    }
                     PhotosPicker(selection: $pickerItem,
                                  matching: .images,
                                  preferredItemEncoding: .current) {
                         Label("Scegli una foto", systemImage: "photo.stack")
                     }
-                    .disabled(model.isWorking || !downloader.isInstalled)
+                    .disabled(model.isWorking || (method == .sharp && !downloader.isInstalled))
 
                     HStack {
                         if model.isWorking { ProgressView().padding(.trailing, 6) }
@@ -126,7 +142,12 @@ struct ContentView: View {
         .onChange(of: pickerItem) { _, item in
             guard let item else { return }
             Task {
-                await model.process(item, keepFraction: keepFraction, compute: compute)
+                switch method {
+                case .depth:
+                    await model.processDepth(item, scene: depthScene)
+                case .sharp:
+                    await model.process(item, keepFraction: keepFraction, compute: compute)
+                }
                 pickerItem = nil
             }
         }
