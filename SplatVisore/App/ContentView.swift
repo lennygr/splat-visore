@@ -11,6 +11,7 @@ struct ContentView: View {
     @AppStorage("keepFraction") private var keepFraction: Double = 0.5
     @AppStorage("compute") private var compute: ComputeChoice = .cpuOnly
     @AppStorage("neckModel") private var neckModel: Bool = true
+    @AppStorage("positionTracking") private var positionTracking: Bool = true
     @AppStorage("renderScale") private var renderScale: Double = 1.0
     @AppStorage("importFlip") private var importFlip: Bool = true
     @AppStorage("method") private var method: ReconMethod = .depth
@@ -132,8 +133,9 @@ struct ContentView: View {
                         Text("75%").tag(0.75)
                         Text("100%").tag(1.0)
                     }
+                    Toggle("Movimento reale (ARKit)", isOn: $positionTracking)
                     Toggle("Modello del collo", isOn: $neckModel)
-                    Text("Visore: Google Cardboard V1. Nel visore: tocca lo schermo per ricentrare, tocca con due dita per uscire.")
+                    Text("Visore: Google Cardboard V1. Nel visore: tocca lo schermo per ricentrare, tieni premuto per camminare in avanti, tocca con due dita per uscire. Il movimento reale usa la fotocamera posteriore: lasciala scoperta e stai in un ambiente illuminato.")
                         .font(.caption).foregroundStyle(.secondary)
                 }
             }
@@ -174,6 +176,7 @@ struct ContentView: View {
     private var currentSettings: ViewerSettings {
         var s = ViewerSettings()
         s.neckModel = neckModel
+        s.positionTracking = positionTracking
         s.renderScale = Float(renderScale)
         return s
     }

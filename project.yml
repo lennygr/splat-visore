@@ -34,6 +34,7 @@ targets:
       path: SplatVisore/Info.plist
       properties:
         CFBundleDisplayName: Splat Visore
+        NSCameraUsageDescription: La fotocamera posteriore serve a seguire i tuoi spostamenti nel visore (ARKit). Le immagini non vengono salvate.
         UILaunchScreen: {}
         UIRequiresFullScreen: true
         UIStatusBarHidden: true

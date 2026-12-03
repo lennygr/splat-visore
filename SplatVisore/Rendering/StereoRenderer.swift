@@ -9,6 +9,8 @@ import UIKit
 struct ViewerSettings {
     var viewer: ViewerParams = .cardboardV1
     var neckModel: Bool = true
+    /// Spostamenti reali con ARKit (fotocamera posteriore scoperta); altrimenti solo rotazione.
+    var positionTracking: Bool = true
     /// Risoluzione delle texture degli occhi rispetto all'altezza dello schermo.
     var renderScale: Float = 1.0
     /// Deve coincidere con GaussianConversion.Settings.worldScale.
@@ -36,7 +38,7 @@ final class StereoRenderer: NSObject, MTKViewDelegate {
     let tracker: HeadPoseProvider
     var settings: ViewerSettings {
         didSet {
-            (tracker as? MotionHeadTracker)?.neckModelEnabled = settings.neckModel
+            tracker.neckModelEnabled = settings.neckModel
             needsLayout = true
         }
     }
@@ -100,7 +102,7 @@ final class StereoRenderer: NSObject, MTKViewDelegate {
         self.distortionPipeline = try device.makeRenderPipelineState(descriptor: descriptor)
 
         super.init()
-        (tracker as? MotionHeadTracker)?.neckModelEnabled = settings.neckModel
+        tracker.neckModelEnabled = settings.neckModel
         Self.log.info("Amplificazione vertici: \(useAmplification)")
     }
 
