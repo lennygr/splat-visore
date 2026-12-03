@@ -8,6 +8,7 @@ struct ContentView: View {
     @State private var pickerItem: PhotosPickerItem?
     @State private var showImporter = false
     @State private var showCapture = false
+    @AppStorage("captureDetail") private var captureDetail: Int = 4_000_000
 
     @AppStorage("keepFraction") private var keepFraction: Double = 0.5
     @AppStorage("compute") private var compute: ComputeChoice = .cpuOnly
@@ -96,12 +97,17 @@ struct ContentView: View {
                     .fullScreenCover(isPresented: $showCapture) {
                         CaptureScreen(onFinish: { frames in
                             showCapture = false
-                            Task { await model.processCapture(frames) }
+                            Task { await model.processCapture(frames, maxSplats: captureDetail) }
                         }, onCancel: {
                             showCapture = false
                         })
                     }
-                    Text("Stanze, oggetti o luoghi all'aperto. Inquadra i pallini bianchi tenendo fermo il telefono: diventano verdi e la foto viene scattata da sola. Poi cammina e guarda in giro: scatta anche quando cambi punto di vista. Serve il LiDAR; all'aperto rende bene entro una decina di metri.")
+                    Picker("Dettaglio", selection: $captureDetail) {
+                        Text("Medio (2 M)").tag(2_000_000)
+                        Text("Alto (4 M)").tag(4_000_000)
+                    }
+                    .disabled(model.isWorking)
+                    Text("Stanze, oggetti o luoghi all'aperto. Inquadra i pallini bianchi tenendo fermo il telefono: diventano verdi e la foto viene scattata da sola. Poi cammina e guarda in giro: scatta anche quando cambi punto di vista. Serve il LiDAR; all'aperto rende bene entro una decina di metri. Se il visore va a scatti, usa il dettaglio Medio.")
                         .font(.caption).foregroundStyle(.secondary)
                 }
 

@@ -1,21 +1,23 @@
 import ARKit
 import CoreImage
+import ImageIO
 import SceneKit
 import SwiftUI
 
 /// Uno scatto della cattura ambiente: colore, profondità LiDAR e posa della fotocamera.
-/// L'immagine è nel verso nativo del sensore (orizzontale), 518×392 come l'ingresso di Depth Anything.
+/// L'immagine è nel verso nativo del sensore (orizzontale), 1036×784 (il doppio dell'ingresso di
+/// Depth Anything), salvata in JPEG per non riempire la memoria con 150 scatti.
 struct CapturedFrame: @unchecked Sendable {
-    static let width = 518
-    static let height = 392
+    static let width = 1036
+    static let height = 784
 
-    let image: CGImage
+    let jpeg: Data
     /// Profondità LiDAR in metri (riga per riga) e confidenza 0–2; nil senza LiDAR.
     let lidar: [Float]?
     let confidence: [UInt8]?
     let lidarWidth: Int
     let lidarHeight: Int
-    /// Intrinseci per `image` (518×392): fx, fy, cx, cy in pixel.
+    /// Intrinseci per l'immagine 1036×784: fx, fy, cx, cy in pixel.
     let fx: Float, fy: Float, cx: Float, cy: Float
     /// Fotocamera -> mondo ARKit (y su, metri). Assi fotocamera: x destra, y su, guarda verso -z.
     let worldFromCamera: simd_float4x4
@@ -167,11 +169,10 @@ final class CaptureModel: NSObject, ObservableObject, ARSessionDelegate {
         let sy = Float(CapturedFrame.height) / h0
         let scaled = CIImage(cvPixelBuffer: pixels)
             .transformed(by: CGAffineTransform(scaleX: CGFloat(sx), y: CGFloat(sy)))
-        guard let image = ciContext.createCGImage(scaled,
-                                                  from: CGRect(x: 0, y: 0, width: CapturedFrame.width,
-                                                               height: CapturedFrame.height),
-                                                  format: .RGBA8,
-                                                  colorSpace: CGColorSpace(name: CGColorSpace.sRGB)) else { return }
+            .cropped(to: CGRect(x: 0, y: 0, width: CapturedFrame.width, height: CapturedFrame.height))
+        let quality = [CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String): 0.9]
+        guard let sRGB = CGColorSpace(name: CGColorSpace.sRGB),
+              let jpeg = ciContext.jpegRepresentation(of: scaled, colorSpace: sRGB, options: quality) else { return }
 
         var lidar: [Float]?
         var confidence: [UInt8]?
@@ -185,7 +186,7 @@ final class CaptureModel: NSObject, ObservableObject, ARSessionDelegate {
         }
 
         let k = frame.camera.intrinsics
-        frames.append(CapturedFrame(image: image, lidar: lidar, confidence: confidence,
+        frames.append(CapturedFrame(jpeg: jpeg, lidar: lidar, confidence: confidence,
                                     lidarWidth: lw, lidarHeight: lh,
                                     fx: k[0][0] * sx, fy: k[1][1] * sy,
                                     cx: k[2][0] * sx, cy: k[2][1] * sy,

@@ -45,7 +45,7 @@ final class AppModel: ObservableObject {
     private var depthModel: DepthModel?
 
     /// Scatti della cattura ambiente -> profondità (Depth Anything + LiDAR) -> una sola scena -> visore.
-    func processCapture(_ frames: [CapturedFrame]) async {
+    func processCapture(_ frames: [CapturedFrame], maxSplats: Int) async {
         guard let device else { lastError = "Metal non disponibile."; return }
         isWorking = true
         lastError = nil
@@ -67,7 +67,7 @@ final class AppModel: ObservableObject {
             let total = frames.count
             setPhase("2/2 Unisco \(total) scatti…")
             let start = Date()
-            let settings = SceneFusion.Settings(worldScale: ViewerSettings().worldScale)
+            let settings = SceneFusion.Settings(maxSplats: maxSplats, worldScale: ViewerSettings().worldScale)
             let result = try await Task.detached(priority: .userInitiated) {
                 try SceneFusion.fuse(frames: frames, depthModel: model, settings: settings, device: device) { done in
                     Task { @MainActor [weak self] in

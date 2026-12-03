@@ -40,8 +40,8 @@ enum DepthSplats {
 
     struct Settings {
         var scene: Scene = .mixed
-        /// Lato lungo della griglia di gaussiane (960 -> circa 690.000 splat).
-        var longSide: Int = 960
+        /// Lato lungo della griglia di gaussiane (1280 -> circa 1,2 milioni di splat, come SHARP).
+        var longSide: Int = 1280
         /// Unità del mondo per metro.
         var worldScale: Float = 10
     }
