@@ -156,21 +156,24 @@ enum DepthSplats {
     }
 
     /// Dove la profondità salta di più del 10% nel vicinato 3×3, il pixel va sul lato più vicino.
-    private static func snapEdges(_ z: inout [Float], width: Int, height: Int) {
+    /// I valori ≤ 0 (profondità non valida) vengono ignorati.
+    static func snapEdges(_ z: inout [Float], width: Int, height: Int) {
         let source = z
         for y in 1..<(height - 1) {
             for x in 1..<(width - 1) {
+                let v = source[y * width + x]
+                guard v > 0 else { continue }
                 var zMin = Float.greatestFiniteMagnitude
                 var zMax: Float = 0
                 for dy in -1...1 {
                     for dx in -1...1 {
-                        let v = source[(y + dy) * width + x + dx]
-                        zMin = min(zMin, v)
-                        zMax = max(zMax, v)
+                        let n = source[(y + dy) * width + x + dx]
+                        guard n > 0 else { continue }
+                        zMin = min(zMin, n)
+                        zMax = max(zMax, n)
                     }
                 }
                 guard zMax - zMin > 0.1 * zMin else { continue }
-                let v = source[y * width + x]
                 z[y * width + x] = (v - zMin) < (zMax - v) ? zMin : zMax
             }
         }

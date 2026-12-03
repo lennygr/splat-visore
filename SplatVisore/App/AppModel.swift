@@ -44,6 +44,61 @@ final class AppModel: ObservableObject {
     private var sharpCompute: ComputeChoice?
     private var depthModel: DepthModel?
 
+    /// Scatti della cattura ambiente -> profondità (Depth Anything + LiDAR) -> una sola scena -> visore.
+    func processCapture(_ frames: [CapturedFrame]) async {
+        guard let device else { lastError = "Metal non disponibile."; return }
+        isWorking = true
+        lastError = nil
+        UIApplication.shared.isIdleTimerDisabled = true
+        defer {
+            isWorking = false
+            phaseStart = nil
+            UIApplication.shared.isIdleTimerDisabled = false
+        }
+
+        do {
+            if depthModel == nil {
+                setPhase("1/2 Carico il modello di profondità…")
+                depthModel = try? await Task.detached(priority: .userInitiated) {
+                    try DepthModel.load()
+                }.value
+            }
+            let model = depthModel
+            let total = frames.count
+            setPhase("2/2 Unisco \(total) scatti…")
+            let start = Date()
+            let settings = SceneFusion.Settings(worldScale: ViewerSettings().worldScale)
+            let result = try await Task.detached(priority: .userInitiated) {
+                try SceneFusion.fuse(frames: frames, depthModel: model, settings: settings, device: device) { done in
+                    Task { @MainActor [weak self] in
+                        self?.status = "2/2 Unisco gli scatti: \(done)/\(total)…"
+                    }
+                }
+            }.value
+            let seconds = Date().timeIntervalSince(start)
+
+            let formatter = DateFormatter()
+            formatter.dateStyle = .short
+            formatter.timeStyle = .short
+            let meta = SavedScene(id: UUID(),
+                                  name: "Ambiente \(formatter.string(from: Date()))",
+                                  date: Date(),
+                                  splatCount: result.buffer.count,
+                                  isSpatial: false,
+                                  baselineMeters: nil)
+            try SceneStore.save(result.buffer, meta: meta)
+            scenes = SceneStore.list()
+
+            status = String(format: "Ambiente pronto in %.0f s: %ld splat da %ld scatti su %ld%@.",
+                            seconds, result.buffer.count, result.usedFrames, total,
+                            model == nil ? " (solo LiDAR)" : "")
+            activeScene = LoadedScene(name: meta.name, splats: result.buffer)
+        } catch {
+            lastError = error.localizedDescription
+            status = "Cattura non elaborata."
+        }
+    }
+
     /// Foto -> Depth Anything -> una gaussiana per pixel -> salvataggio -> visore.
     func processDepth(_ item: PhotosPickerItem, scene: DepthSplats.Scene) async {
         guard let device else { lastError = "Metal non disponibile."; return }

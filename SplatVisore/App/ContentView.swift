@@ -7,6 +7,7 @@ struct ContentView: View {
     @StateObject private var downloader = ModelDownloader()
     @State private var pickerItem: PhotosPickerItem?
     @State private var showImporter = false
+    @State private var showCapture = false
 
     @AppStorage("keepFraction") private var keepFraction: Double = 0.5
     @AppStorage("compute") private var compute: ComputeChoice = .cpuOnly
@@ -83,6 +84,25 @@ struct ContentView: View {
                     if let error = model.lastError {
                         Text(error).font(.callout).foregroundStyle(.red)
                     }
+                }
+
+                Section("Cattura un ambiente") {
+                    Button {
+                        showCapture = true
+                    } label: {
+                        Label("Cattura ambiente (più scatti)", systemImage: "viewfinder")
+                    }
+                    .disabled(model.isWorking)
+                    .fullScreenCover(isPresented: $showCapture) {
+                        CaptureScreen(onFinish: { frames in
+                            showCapture = false
+                            Task { await model.processCapture(frames) }
+                        }, onCancel: {
+                            showCapture = false
+                        })
+                    }
+                    Text("Stanze, oggetti o luoghi all'aperto. Inquadra i pallini bianchi tenendo fermo il telefono: diventano verdi e la foto viene scattata da sola. Poi cammina e guarda in giro: scatta anche quando cambi punto di vista. Serve il LiDAR; all'aperto rende bene entro una decina di metri.")
+                        .font(.caption).foregroundStyle(.secondary)
                 }
 
                 Section("Importa una scena") {
