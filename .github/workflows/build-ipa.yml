@@ -6,6 +6,10 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      runner:
+        description: "Mac di GitHub (macos-15 = Apple Silicon, macos-15-intel = Intel)"
+        default: macos-15
 
 permissions:
   contents: write   # per pubblicare l'IPA nella release "latest-build"
@@ -16,7 +20,7 @@ concurrency:
 
 jobs:
   build:
-    runs-on: macos-15
+    runs-on: ${{ github.event.inputs.runner || 'macos-15' }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
