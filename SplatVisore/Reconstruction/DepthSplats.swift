@@ -51,26 +51,45 @@ enum DepthSplats {
         var errorDescription: String? { "Non riesco a leggere i colori della foto." }
     }
 
+    struct Output {
+        let buffer: MetalBuffer<EncodedSplatPoint>
+        /// Splat dello strato di sfondo (dietro i bordi degli oggetti).
+        let background: Int
+        /// true se i colori dello sfondo sono stati ridipinti da LaMa.
+        let inpainted: Bool
+    }
+
+    /// - metric: allineamento in metri dalla coppia stereo (se nil, si usa `settings.scene`).
+    /// - inpainter: LaMa per i colori dietro gli oggetti (se nil, si allunga il colore dello sfondo).
     static func makeSplatBuffer(image: CGImage,
                                 focalLengthPixels: Double,
                                 depth: DepthMap,
                                 settings: Settings,
-                                device: MTLDevice) throws -> MetalBuffer<EncodedSplatPoint> {
+                                metric: StereoDepth.Fit? = nil,
+                                inpainter: Inpainter? = nil,
+                                device: MTLDevice) throws -> Output {
         let scale = min(1, Double(settings.longSide) / Double(max(image.width, image.height)))
         let gw = max(2, Int((Double(image.width) * scale).rounded()))
         let gh = max(2, Int((Double(image.height) * scale).rounded()))
         let focal = Float((focalLengthPixels > 0 ? focalLengthPixels : 0.8 * Double(max(image.width, image.height))) * scale)
 
         let rgba = try colors(image, width: gw, height: gh)
-        var z = metricDepth(depth, width: gw, height: gh, scene: settings.scene)
+        var z = metricDepth(depth, width: gw, height: gh, scene: settings.scene, metric: metric)
         snapEdges(&z, width: gw, height: gh)
+
+        // Strato di sfondo: cosa c'è dietro i bordi degli oggetti, visibile muovendo la testa.
+        let ring = occludedRing(z: z, width: gw, height: gh, radius: max(8, Int(0.04 * Float(max(gw, gh)))))
+        var backgroundColors: [UInt8]?
+        if let inpainter, ring.count > 0 {
+            backgroundColors = try? inpainter.inpaint(image: image, mask: ring.mask, gridWidth: gw, gridHeight: gh)
+        }
 
         let s = settings.worldScale
         let shC0 = SplatPoint.Color.SH_C0
         let identity = simd_quatf(ix: 0, iy: 0, iz: 0, r: 1)
         let cx = Float(gw) / 2
         let cy = Float(gh) / 2
-        let buffer = try MetalBuffer<EncodedSplatPoint>(device: device, capacity: gw * gh)
+        let buffer = try MetalBuffer<EncodedSplatPoint>(device: device, capacity: gw * gh + ring.count)
         var written = 0
         for y in 0..<gh {
             for x in 0..<gw {
@@ -89,10 +108,80 @@ enum DepthSplats {
                                                            scale: SIMD3(radius, radius, radius * 0.3),
                                                            rotation: identity)
                 written += 1
+
+                // Dietro questo pixel (se fa parte del bordo di un oggetto) c'è lo sfondo.
+                guard ring.mask[i] else { continue }
+                let behind = ring.depth[i]
+                let bgPixel = behind / focal
+                let bgPosition = SIMD3<Float>((Float(x) + 0.5 - cx) * bgPixel,
+                                              -(Float(y) + 0.5 - cy) * bgPixel,
+                                              -behind) * s
+                let source = backgroundColors.map { ($0, i) } ?? (rgba, Int(ring.seed[i]))
+                let bgColor = SIMD3<Float>(Float(source.0[source.1 * 4]), Float(source.0[source.1 * 4 + 1]),
+                                           Float(source.0[source.1 * 4 + 2])) / 255
+                let bgRadius = 0.7 * bgPixel * s
+                buffer.values[written] = EncodedSplatPoint(position: bgPosition,
+                                                           colorSH0: (bgColor - 0.5) / shC0,
+                                                           opacity: 0.98,
+                                                           scale: SIMD3(bgRadius, bgRadius, bgRadius * 0.3),
+                                                           rotation: identity)
+                written += 1
             }
         }
         buffer.count = written
-        return buffer
+        return Output(buffer: buffer, background: ring.count, inpainted: backgroundColors != nil)
+    }
+
+    /// Pixel in primo piano vicini a un salto di profondità (entro `radius` pixel dal bordo):
+    /// dietro di loro va ricostruito lo sfondo. Per ognuno: profondità dello sfondo e pixel
+    /// di sfondo da cui prendere il colore se LaMa non c'è.
+    private static func occludedRing(z: [Float], width w: Int, height h: Int, radius: Int)
+        -> (mask: [Bool], depth: [Float], seed: [Int32], count: Int) {
+        var mask = [Bool](repeating: false, count: w * h)
+        var depth = [Float](repeating: 0, count: w * h)
+        var seed = [Int32](repeating: 0, count: w * h)
+        var distance = [Int16](repeating: -1, count: w * h)
+        var queue: [Int] = []
+        queue.reserveCapacity(w * h / 8)
+
+        for y in 1..<(h - 1) {
+            for x in 1..<(w - 1) {
+                let p = y * w + x
+                let zp = z[p]
+                guard zp > 0 else { continue }
+                var farthest: Float = 0
+                var farIndex = -1
+                for q in [p - 1, p + 1, p - w, p + w] where z[q] > zp * 1.08 && z[q] > farthest {
+                    farthest = z[q]
+                    farIndex = q
+                }
+                guard farIndex >= 0 else { continue }
+                mask[p] = true
+                depth[p] = farthest
+                seed[p] = Int32(farIndex)
+                distance[p] = 0
+                queue.append(p)
+            }
+        }
+
+        var head = 0
+        while head < queue.count {
+            let p = queue[head]
+            head += 1
+            let d = Int(distance[p])
+            guard d < radius else { continue }
+            let x = p % w
+            let y = p / w
+            for (q, ok) in [(p - 1, x > 0), (p + 1, x < w - 1), (p - w, y > 0), (p + w, y < h - 1)] where ok {
+                guard distance[q] < 0, z[q] > 0, z[q] * 1.08 < depth[p] else { continue }
+                mask[q] = true
+                depth[q] = depth[p]
+                seed[q] = seed[p]
+                distance[q] = Int16(d + 1)
+                queue.append(q)
+            }
+        }
+        return (mask, depth, seed, queue.count)
     }
 
     /// Colori sRGB (RGBA, 8 bit) della foto ridimensionata alla griglia.
@@ -112,7 +201,8 @@ enum DepthSplats {
     }
 
     /// Disparità relativa -> metri, campionata (bilineare) sulla griglia.
-    private static func metricDepth(_ depth: DepthMap, width: Int, height: Int, scene: Scene) -> [Float] {
+    private static func metricDepth(_ depth: DepthMap, width: Int, height: Int, scene: Scene,
+                                    metric: StereoDepth.Fit?) -> [Float] {
         // Estremi robusti (2° e 98° percentile) per ignorare pochi pixel anomali.
         let step = max(1, depth.values.count / 100_000)
         var sample: [Float] = []
@@ -148,8 +238,14 @@ enum DepthSplats {
                 let d = depth.values[y1 * depth.width + x1]
                 var disparity = (a * (1 - tx) + b * tx) * (1 - ty) + (c * (1 - tx) + d * tx) * ty
                 if !disparity.isFinite { disparity = lo }
-                let t = min(max((disparity - lo) / (hi - lo), 0), 1)
-                z[y * width + x] = 1 / (invFar + t * (invNear - invFar))
+                if let metric {
+                    // Metri veri dalla coppia stereo (oltre 80 m: sfondo lontano).
+                    let inverse = metric.a * disparity + metric.b
+                    z[y * width + x] = inverse > 1.0 / 80 ? max(0.15, 1 / inverse) : 80
+                } else {
+                    let t = min(max((disparity - lo) / (hi - lo), 0), 1)
+                    z[y * width + x] = 1 / (invFar + t * (invNear - invFar))
+                }
             }
         }
         return z

@@ -42,6 +42,22 @@ jobs:
                             local_dir="SplatVisore/Models")
           EOF
           rm -rf SplatVisore/Models/.cache
+
+      - name: Scarica LaMa (riempimento dello sfondo, Apache 2.0)
+        run: |
+          /tmp/hf/bin/python - <<'EOF' || echo "::warning::download di LaMa non riuscito"
+          from huggingface_hub import snapshot_download
+          snapshot_download(repo_id="Dadm-n/lama-dilated-coreml",
+                            allow_patterns=["Resources/LaMa.mlpackage/*"],
+                            local_dir="/tmp/lama")
+          EOF
+          if [ -d /tmp/lama/Resources/LaMa.mlpackage ]; then
+            rm -rf SplatVisore/Models/LaMa.mlpackage
+            cp -R /tmp/lama/Resources/LaMa.mlpackage SplatVisore/Models/LaMa.mlpackage
+            du -sh SplatVisore/Models/LaMa.mlpackage
+          else
+            echo "::warning::LaMa non scaricato: l'app userà il colore allungato per lo sfondo"
+          fi
           find SplatVisore/Models -type f | head -20
           du -sh SplatVisore/Models/DepthAnythingV2SmallF16.mlpackage
 

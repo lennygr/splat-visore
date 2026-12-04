@@ -43,6 +43,8 @@ final class AppModel: ObservableObject {
     private var sharp: SharpModel?
     private var sharpCompute: ComputeChoice?
     private var depthModel: DepthModel?
+    private var inpainter: Inpainter?
+    private var inpainterTried = false
 
     /// Scatti della cattura ambiente -> profondità (Depth Anything + LiDAR) -> una sola scena -> visore.
     func processCapture(_ frames: [CapturedFrame], maxSplats: Int) async {
@@ -127,18 +129,31 @@ final class AppModel: ObservableObject {
                 }.value
             }
             guard let depthModel else { throw DepthModel.DepthError.missing }
+            // LaMa è facoltativo: se manca o non si carica, lo sfondo usa il colore allungato.
+            if !inpainterTried {
+                inpainterTried = true
+                inpainter = try? await Task.detached(priority: .userInitiated) {
+                    try Inpainter.load()
+                }.value
+            }
+            let inpainter = self.inpainter
 
-            setPhase("2/2 Calcolo la profondità e creo la scena…")
+            setPhase("2/2 Calcolo la profondità, lo sfondo nascosto e la scena…")
             let start = Date()
             let settings = DepthSplats.Settings(scene: scene, worldScale: ViewerSettings().worldScale)
-            let buffer = try await Task.detached(priority: .userInitiated) {
+            let (output, stereo) = try await Task.detached(priority: .userInitiated) {
                 let depth = try depthModel.predict(photo.image)
-                return try DepthSplats.makeSplatBuffer(image: photo.image,
-                                                       focalLengthPixels: photo.focalLengthPixels,
-                                                       depth: depth,
-                                                       settings: settings,
-                                                       device: device)
+                let stereo = photo.isSpatial ? StereoDepth.fit(photo: photo, disparity: depth) : nil
+                let output = try DepthSplats.makeSplatBuffer(image: photo.image,
+                                                             focalLengthPixels: photo.focalLengthPixels,
+                                                             depth: depth,
+                                                             settings: settings,
+                                                             metric: stereo,
+                                                             inpainter: inpainter,
+                                                             device: device)
+                return (output, stereo)
             }.value
+            let buffer = output.buffer
             let seconds = Date().timeIntervalSince(start)
 
             let formatter = DateFormatter()
@@ -153,8 +168,17 @@ final class AppModel: ObservableObject {
             try SceneStore.save(buffer, meta: meta)
             scenes = SceneStore.list()
 
-            status = String(format: "Fatto in %.1f s: %ld splat (profondità, %@).",
-                            seconds, buffer.count, scene.label)
+            let depthSource: String
+            if stereo != nil {
+                depthSource = "metri dalla coppia stereo"
+            } else if photo.isSpatial {
+                depthSource = "stereo non affidabile, ambiente \(scene.label)"
+            } else {
+                depthSource = "ambiente \(scene.label)"
+            }
+            let backgroundSource = output.inpainted ? "ridipinto da LaMa" : "colore allungato"
+            status = String(format: "Fatto in %.1f s: %ld splat (%@; sfondo nascosto: %ld, %@).",
+                            seconds, buffer.count, depthSource, output.background, backgroundSource)
             activeScene = LoadedScene(name: meta.name, splats: buffer)
         } catch {
             lastError = error.localizedDescription

@@ -17,6 +17,11 @@ Modello di Lihe Yang et al., conversione Core ML di Apple (apple/coreml-depth-an
 Apache License 2.0 (https://www.apache.org/licenses/LICENSE-2.0). Scaricato durante la build
 in `SplatVisore/Models/DepthAnythingV2SmallF16.mlpackage`, senza modifiche.
 
+## LaMa — incluso
+Resolution-robust Large Mask Inpainting with Fourier Convolutions (Suvorov et al., advimman/lama),
+Apache License 2.0. Conversione Core ML Dadm-n/lama-dilated-coreml (palettizzata a 6 bit),
+scaricata durante la build in `SplatVisore/Models/LaMa.mlpackage`, senza modifiche.
+
 ## SHARP (Apple) — non incluso
 Il modello va scaricato a parte. Licenza Apple Machine Learning Research Model: solo ricerca,
 uso commerciale escluso. Conversione Core ML: pearsonkyle/Sharp-coreml.
