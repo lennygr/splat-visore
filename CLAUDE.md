@@ -22,7 +22,8 @@ App iOS (Swift, SwiftUI, Metal) per esplorare scene Gaussian splat in un visore 
   id=$(gh api repos/lennygr/splat-visore/releases/tags/latest-build -q '.assets[] | select(.name=="SplatVisore.ipa") | .id')
   gh api -H "Accept: application/octet-stream" repos/lennygr/splat-visore/releases/assets/$id > SplatVisore-vNN.ipa
   ```
-- Rinomina l'IPA con la versione (ultima consegnata: **v11**, commit 82aa21a) e mandalo in chat.
+- **Scarica sempre nella cartella Download dell'utente** (`C:\Users\Leonardo Granero\Downloads`), mai in cartelle temporanee.
+- Rinomina l'IPA con la versione (ultima consegnata: **v12**, commit 3e8b8c2) e mandalo in chat.
 - L'utente installa con Sideloadly e Apple ID gratuito (firma valida 7 giorni).
 - Nessun test locale possibile: verifica che compili guardando il log della Action (`gh run view --log-failed`). Per la logica numerica usa script Python/numpy di prova.
 
