@@ -95,11 +95,20 @@ public class PLYReader {
                                                    bufferSize: Constants.bodyBufferLen)
         let iterator = byteStream.makeAsyncIterator()
 
-        let preHeaderData = try await readData(from: iterator, until: Constants.headerStartToken, maxLength: 0)
-        guard preHeaderData != nil else {
+        // Prima riga: "ply", tollerando BOM UTF-8, spazi e fine riga Windows ("\r\n").
+        guard var firstLine = try await readData(from: iterator, until: Data([UInt8(ascii: "\n")]), maxLength: 64) else {
             throw Error.headerStartMissing
         }
-        let headerData = try await readData(from: iterator, until: Constants.headerEndToken, maxLength: Constants.headerMaxLen)
+        if firstLine.starts(with: [0xEF, 0xBB, 0xBF]) { firstLine = firstLine.dropFirst(3) }
+        let usesCRLF = firstLine.last == UInt8(ascii: "\r")
+        guard String(decoding: firstLine, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+                == PLYHeader.Keyword.ply.rawValue else {
+            throw Error.headerStartMissing
+        }
+        let endToken = usesCRLF
+            ? "\(PLYHeader.Keyword.endHeader.rawValue)\r\n".data(using: .utf8)!
+            : Constants.headerEndToken
+        let headerData = try await readData(from: iterator, until: endToken, maxLength: Constants.headerMaxLen)
         guard let headerData else {
             throw Error.headerEndMissing
         }

@@ -61,6 +61,7 @@ Con l'occhio destro "dritto", il sinistro vede zone buie a sinistra.
 ### 2. "Guarda e pizzica" funziona solo con la mano esattamente davanti alla fotocamera
 - `PinchDetector.detect` richiede polso e base dell'indice con confidenza > 0,3: con la mano vicina il polso esce spesso dall'inquadratura e la mano viene scartata del tutto (`return (false, false)`).
 - Correzioni: non richiedere il polso; misurare la grandezza della mano con altri giunti (es. indexMCP–indexPIP, thumbIP–thumbTip) o usare la distanza assoluta normalizzata; abbassare le soglie; verificare l'orientamento passato a Vision (`.up` in landscapeRight, `.down` in landscapeLeft).
+- **v12 (da provare)**: polso non più obbligatorio; grandezza della mano = mediana di più ossa visibili (polso–indice, falangi di indice, medio e pollice); soglie di confidenza 0,3/0,2; ~0,27 s di tolleranza se Vision perde la mano durante un pizzico. Orientamento verificato (`.up`/`.down`).
 - Limite fisico: ARKit usa la fotocamera grandangolare (~±25° in verticale); una mano all'altezza del petto non si vede. Valutare un'alternativa: telecomando Bluetooth economico, tocco sul visore, permanenza dello sguardo.
 
 ### 3. Il riempimento dietro gli oggetti (foto singola) non funziona
@@ -70,6 +71,7 @@ Con l'occhio destro "dritto", il sinistro vede zone buie a sinistra.
 
 ### 4. Import PLY di Scaniverse: "Header start missing"
 - `PLYReader` vuole l'intestazione esattamente "ply\n"; serve il file dell'utente per vedere com'è (forse "\r\n" o un formato diverso).
+- **v12 (da provare)**: `PLYReader` accetta BOM e "\r\n"; `SplatImporter` riconosce il formato dai primi byte (gzip/"NGSP" = SPZ anche se si chiama .ply; ZIP = messaggio chiaro). Se l'errore resta, serve comunque il file.
 
 ## Arretrato
 

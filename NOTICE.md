@@ -2,7 +2,7 @@
 
 ## MetalSplatter
 Copyright (c) 2026 Sean Cier — Licenza MIT (vedi `MetalSplatter/LICENSE`).
-Fork locale in `MetalSplatter/`, con una modifica descritta in `MetalSplatter-PATCH.diff`.
+Fork locale in `MetalSplatter/`, con le modifiche descritte in `MetalSplatter-PATCH.diff`.
 
 ## Google Cardboard SDK
 Copyright 2019–2021 Google LLC — Apache License 2.0 (https://www.apache.org/licenses/LICENSE-2.0).

@@ -30,6 +30,7 @@ enum SplatImporter {
     enum ImportError: LocalizedError {
         case unsupported(String)
         case empty
+        case zipArchive
 
         var errorDescription: String? {
             switch self {
@@ -37,6 +38,8 @@ enum SplatImporter {
                 return "Formato \".\(ext)\" non supportato: usa un file PLY, SPZ o .splat."
             case .empty:
                 return "Il file non contiene splat utilizzabili."
+            case .zipArchive:
+                return "Il file è un archivio ZIP: aprilo in File e importa il PLY o SPZ che contiene."
             }
         }
     }
@@ -44,10 +47,17 @@ enum SplatImporter {
     static func load(url: URL, settings: Settings, device: MTLDevice) async throws -> Result {
         let ext = url.pathExtension.lowercased()
         guard ["ply", "spz", "splat"].contains(ext) else { throw ImportError.unsupported(ext) }
-        let isSharp = ext == "ply" && plyHeader(url).contains("element intrinsic")
+        // Il formato si riconosce dal contenuto: alcune app salvano SPZ (gzip) con estensione .ply.
+        let format = try sniffFormat(url) ?? SplatFileFormat(for: url)
+        let isSharp = format == .ply && plyHeader(url).contains("element intrinsic")
+        let reader: SplatSceneReader = switch format {
+        case .ply?: try SplatPLYSceneReader(url)
+        case .spz?: try SPZSceneReader(url)
+        case .dotSplat?, nil: try DotSplatSceneReader(url)
+        }
 
         var points: [SplatPoint] = []
-        for try await batch in try await AutodetectSceneReader(url).read() {
+        for try await batch in try await reader.read() {
             points.append(contentsOf: batch)
         }
         guard !points.isEmpty else { throw ImportError.empty }
@@ -101,6 +111,20 @@ enum SplatImporter {
         sample.sort()
         let index = Int(Float(sample.count - 1) * (1 - max(0.01, keepFraction)))
         return sample[max(0, min(sample.count - 1, index))]
+    }
+
+    /// Formato dai primi byte del file; nil se non riconoscibile (si usa l'estensione).
+    private static func sniffFormat(_ url: URL) throws -> SplatFileFormat? {
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? handle.close() }
+        let head = [UInt8]((try? handle.read(upToCount: 16)) ?? Data())
+        if head.starts(with: [0x1F, 0x8B]) || head.starts(with: Array("NGSP".utf8)) { return .spz }
+        if head.starts(with: Array("PK".utf8)) { throw ImportError.zipArchive }
+        var text = String(decoding: head, as: UTF8.self)
+        if text.hasPrefix("\u{FEFF}") { text.removeFirst() }
+        if text.trimmingCharacters(in: .whitespaces).hasPrefix("ply") { return .ply }
+        if head.isEmpty { throw ImportError.empty }
+        return nil
     }
 
     /// Intestazione testuale del PLY (fino a "end_header").

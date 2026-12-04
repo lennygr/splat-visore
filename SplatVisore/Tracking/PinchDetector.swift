@@ -35,25 +35,63 @@ final class PinchDetector: @unchecked Sendable {
         }
     }
 
+    /// Solo sulla coda: immagini consecutive senza mano. Per poche immagini si tiene lo stato,
+    /// così un pizzico non si interrompe se Vision perde la mano per un istante.
+    private var misses = 0
+    private static let maxMisses = 4  // ~0,27 s a 15 Hz
+
+    /// Ossa usate per stimare la grandezza della mano, con la lunghezza tipica rispetto a
+    /// polso–base dell'indice (= 1). Basta che se ne veda una: il polso non è più obbligatorio
+    /// (con la mano vicina alla fotocamera esce spesso dall'inquadratura).
+    private static let bones: [(VNHumanHandPoseObservation.JointName, VNHumanHandPoseObservation.JointName, CGFloat)] = [
+        (.wrist, .indexMCP, 1.0),
+        (.indexMCP, .middleMCP, 0.25),
+        (.indexMCP, .indexPIP, 0.48),
+        (.indexPIP, .indexDIP, 0.28),
+        (.middleMCP, .middlePIP, 0.53),
+        (.thumbMP, .thumbIP, 0.36),
+        (.thumbIP, .thumbTip, 0.33),
+    ]
+
     private func detect(_ buffer: CVPixelBuffer, orientation: CGImagePropertyOrientation) -> (Bool, Bool) {
         let handler = VNImageRequestHandler(cvPixelBuffer: buffer, orientation: orientation, options: [:])
         guard (try? handler.perform([request])) != nil,
               let hand = request.results?.first,
-              let thumb = try? hand.recognizedPoint(.thumbTip),
-              let index = try? hand.recognizedPoint(.indexTip),
-              let wrist = try? hand.recognizedPoint(.wrist),
-              let indexBase = try? hand.recognizedPoint(.indexMCP),
-              thumb.confidence > 0.4, index.confidence > 0.4,
-              wrist.confidence > 0.3, indexBase.confidence > 0.3 else {
-            pinching = false
-            return (false, false)
+              let points = try? hand.recognizedPoints(.all),
+              let thumb = points[.thumbTip], let index = points[.indexTip],
+              thumb.confidence > 0.3, index.confidence > 0.3 else {
+            return lost()
         }
-        // Distanza pollice–indice rispetto alla grandezza della mano (polso–base dell'indice).
-        let size = hypot(wrist.location.x - indexBase.location.x, wrist.location.y - indexBase.location.y)
-        guard size > 0.02 else { return (true, pinching) }
-        let gap = hypot(thumb.location.x - index.location.x, thumb.location.y - index.location.y) / size
+        misses = 0
+        let gapAbs = hypot(thumb.location.x - index.location.x, thumb.location.y - index.location.y)
+
+        // Grandezza della mano: mediana delle stime dalle ossa visibili.
+        var estimates: [CGFloat] = []
+        for (a, b, ratio) in Self.bones {
+            guard let pa = points[a], let pb = points[b], pa.confidence > 0.2, pb.confidence > 0.2 else { continue }
+            let length = hypot(pa.location.x - pb.location.x, pa.location.y - pb.location.y)
+            if length > 0.003 { estimates.append(length / ratio) }
+        }
+        let gap: CGFloat
+        if !estimates.isEmpty {
+            estimates.sort()
+            let size = estimates[estimates.count / 2]
+            guard size > 0.02 else { return (true, pinching) }
+            gap = gapAbs / size
+        } else {
+            // Nessun osso affidabile: distanza assoluta (coordinate normalizzate dell'immagine),
+            // tarata su una mano a ~30 cm (polso–indice ≈ 0,15 dell'immagine).
+            gap = gapAbs / 0.15
+        }
         pinching = pinching ? gap < 0.5 : gap < 0.3
         return (true, pinching)
+    }
+
+    private func lost() -> (Bool, Bool) {
+        misses += 1
+        if misses <= Self.maxMisses, pinching { return (true, true) }
+        pinching = false
+        return (false, false)
     }
 }
 
