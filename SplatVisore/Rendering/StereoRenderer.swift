@@ -11,6 +11,8 @@ struct ViewerSettings {
     var neckModel: Bool = true
     /// Spostamenti reali con ARKit (fotocamera posteriore scoperta); altrimenti solo rotazione.
     var positionTracking: Bool = true
+    /// "Guarda e pizzica": pizzico tenuto = cammina, doppio pizzico = ricentra (serve ARKit).
+    var pinchGesture: Bool = true
     /// Risoluzione delle texture degli occhi rispetto all'altezza dello schermo.
     var renderScale: Float = 1.0
     /// Deve coincidere con GaussianConversion.Settings.worldScale.
@@ -44,6 +46,11 @@ final class StereoRenderer: NSObject, MTKViewDelegate {
     }
 
     private var lens: CardboardLens?
+
+    /// Centri delle lenti sullo schermo (frazioni), per il mirino del pizzico.
+    var lensCenterFractions: [CGPoint]? {
+        lens.map { lens in Eye.allCases.map { lens.lensCenterFraction($0) } }
+    }
     private var eyeTexture: MTLTexture?
     private var eyeSliceViews: [MTLTexture] = []
     private var eyeSize = 0

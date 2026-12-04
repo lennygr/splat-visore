@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 import simd
 
@@ -172,6 +173,15 @@ struct CardboardLens {
     }
 
     // MARK: - Privati (porting diretto)
+
+    /// Centro della lente sullo schermo, come frazione (x da sinistra, y dall'alto).
+    func lensCenterFraction(_ eye: Eye) -> CGPoint {
+        let x = eye == .left
+            ? (screenWidthMeters - params.interLensDistance) / 2
+            : (screenWidthMeters + params.interLensDistance) / 2
+        return CGPoint(x: CGFloat(x / screenWidthMeters),
+                       y: CGFloat(1 - yEyeOffsetMeters() / screenHeightMeters))
+    }
 
     private func yEyeOffsetMeters() -> Float {
         switch params.verticalAlignment {

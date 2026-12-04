@@ -14,6 +14,7 @@ struct ContentView: View {
     @AppStorage("compute") private var compute: ComputeChoice = .cpuOnly
     @AppStorage("neckModel") private var neckModel: Bool = true
     @AppStorage("positionTracking") private var positionTracking: Bool = true
+    @AppStorage("pinchGesture") private var pinchGesture: Bool = true
     @AppStorage("renderScale") private var renderScale: Double = 1.0
     @AppStorage("importFlip") private var importFlip: Bool = true
     @AppStorage("method") private var method: ReconMethod = .depth
@@ -160,8 +161,10 @@ struct ContentView: View {
                         Text("100%").tag(1.0)
                     }
                     Toggle("Movimento reale (ARKit)", isOn: $positionTracking)
+                    Toggle("Guarda e pizzica", isOn: $pinchGesture)
+                        .disabled(!positionTracking)
                     Toggle("Modello del collo", isOn: $neckModel)
-                    Text("Visore: Google Cardboard V1. Nel visore: tocca lo schermo per ricentrare, tieni premuto per camminare in avanti, tocca con due dita per uscire. Il movimento reale usa la fotocamera posteriore: lasciala scoperta e stai in un ambiente illuminato.")
+                    Text("Visore: Google Cardboard V1. Nel visore: tocca lo schermo per ricentrare, tieni premuto per camminare in avanti, tocca con due dita per uscire. Il movimento reale usa la fotocamera posteriore: lasciala scoperta e stai in un ambiente illuminato. Guarda e pizzica: con la mano davanti alla fotocamera, pizzica e tieni per camminare dove guardi, pizzica due volte per ricentrare; il mirino diventa verde quando ti vede pizzicare.")
                         .font(.caption).foregroundStyle(.secondary)
                 }
             }
@@ -203,6 +206,7 @@ struct ContentView: View {
         var s = ViewerSettings()
         s.neckModel = neckModel
         s.positionTracking = positionTracking
+        s.pinchGesture = pinchGesture
         s.renderScale = Float(renderScale)
         return s
     }

@@ -124,6 +124,11 @@ final class ARKitHeadTracker: HeadPoseProvider {
         fallback.stop()
     }
 
+    /// Ultima immagine della fotocamera posteriore (per il gesto del pizzico).
+    var latestImage: CVPixelBuffer? {
+        session.currentFrame?.capturedImage
+    }
+
     func recenter() {
         needsRecenter = true
         fallback.recenter()
