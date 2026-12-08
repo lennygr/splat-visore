@@ -23,7 +23,8 @@ App iOS (Swift, SwiftUI, Metal) per esplorare scene Gaussian splat in un visore 
   gh api -H "Accept: application/octet-stream" repos/lennygr/splat-visore/releases/assets/$id > SplatVisore-vNN.ipa
   ```
 - **Scarica sempre nella cartella Download dell'utente** (`C:\Users\Leonardo Granero\Downloads`), mai in cartelle temporanee.
-- Rinomina l'IPA con la versione (ultima consegnata: **v12**, commit 3e8b8c2) e mandalo in chat.
+- Il repo è pubblico: in alternativa a `gh`, l'IPA si scarica anche da `https://github.com/lennygr/splat-visore/releases/download/latest-build/SplatVisore.ipa` e lo stato della Action si legge dall'API pubblica (i log invece richiedono `gh` autenticato; sul PC `gh` è in `C:\Program Files\GitHub CLI\gh.exe`).
+- Rinomina l'IPA con la versione (ultima consegnata: **v13**, commit 82c614c) e mandalo in chat.
 - L'utente installa con Sideloadly e Apple ID gratuito (firma valida 7 giorni).
 - Nessun test locale possibile: verifica che compili guardando il log della Action (`gh run view --log-failed`). Per la logica numerica usa script Python/numpy di prova.
 
@@ -32,7 +33,7 @@ App iOS (Swift, SwiftUI, Metal) per esplorare scene Gaussian splat in un visore 
 | Cartella | Contenuto |
 |---|---|
 | `App/` | `AppModel` (pipeline: foto → profondità → splat; import; cattura), `ContentView` (menu), `VRView` (visore, gesti, pizzico) |
-| `Reconstruction/` | `DepthModel` (Depth Anything V2 Small, ingresso fisso 518×392: le foto verticali vengono ruotate e poi `rotateBack`), `DepthSplats` (mappa di profondità → gaussiane, anello di occlusione + sfondo), `StereoDepth` (scala metrica da foto spaziali con flusso ottico Vision), `Inpainter` (LaMa 512×512), `SplatImporter` (PLY/SPZ/.splat), `SharpModel` (SHARP, solo ricerca) |
+| `Reconstruction/` | `DepthModel` (Depth Anything V2 Small, ingresso fisso 518×392: le foto verticali vengono ruotate e poi `rotateBack`), `DepthSplats` (mappa di profondità → gaussiane; strati nascosti dietro i bordi con `fillLayer`), `StereoDepth` (scala metrica da foto spaziali con flusso ottico Vision), `Inpainter` (LaMa 512×512, a ritagli sulla griglia), `SplatImporter` (PLY/SPZ/.splat), `SharpModel` (SHARP, solo ricerca) |
 | `Capture/` | `CaptureView` (cattura guidata ARKit+LiDAR con 36 pallini), `SceneFusion` (fusione degli scatti in un'unica nuvola di splat, griglia di voxel anti-doppioni) |
 | `Rendering/` | `StereoRenderer` (due occhi, MetalSplatter, amplificazione dei vertici), `CardboardLens` (porting del Cardboard SDK: FOV, mesh di distorsione, modello del collo), `Distortion.metal` |
 | `Tracking/` | `HeadTracking` (ARKit 6DoF con ricaduta su CoreMotion, `WalkingTracker`), `PinchDetector` (Vision hand pose) |
@@ -66,9 +67,16 @@ Con l'occhio destro "dritto", il sinistro vede zone buie a sinistra.
 - Limite fisico: ARKit usa la fotocamera grandangolare (~±25° in verticale); una mano all'altezza del petto non si vede. Valutare un'alternativa: telecomando Bluetooth economico, tocco sul visore, permanenza dello sguardo.
 
 ### 3. Il riempimento dietro gli oggetti (foto singola) non funziona
-- Oggi `occludedRing` crea uno sfondo solo in un anello di raggio max(8, 4% del lato lungo) attorno ai bordi in primo piano; spostandosi di decine di cm si scoprono buchi molto più grandi.
-- Verificare nel messaggio di stato dopo una foto se compare "ridipinto da LaMa" o "colore allungato" (cioè se LaMa si carica davvero).
-- Strade: raggio dell'anello proporzionale alla differenza di profondità e allo spostamento massimo previsto; più strati (layered depth) con LaMa a più riprese; distinguere i buchi ai bordi dell'inquadratura (servirebbe "espandi il mondo") dai buchi dietro gli oggetti.
+- Fino alla v12: un solo anello di raggio fisso (max(8, 4% del lato lungo)) con profondità costante e LaMa su tutta la foto a 512×512 → buchi spostandosi di decine di cm.
+- **v13 (da provare)**, schema di Shih et al. 2020 reimplementato (nessun codice loro: il repo include EdgeConnect, CC BY-NC):
+  - impostazione "Quanto ti muovi" (`maxTravel` 0,25/0,5/1 m): raggio per ogni seme = clamp(1,2·f·maxTravel·(1/z_n − 1/z_f), 8, 35% del lato lungo); BFS in ordine di distanza, vince il bordo più vicino;
+  - profondità dello sfondo: push-pull sulla disparità, per gruppi di profondità (fasce del 25%), usando solo il contesto collegato ai semi entro il 2% del lato senza attraversare altri salti; vincolo ≥ 1,08 × primo piano;
+  - LaMa a ritagli a risoluzione piena (componenti + margine, max 16), maschera allargata di 3 px;
+  - fino a 2 strati (`maxLayers`); tetto nascosti 60% dei visibili, poi passo 2×2;
+  - stato: "Strati: N, nascosti: X splat (a + b), LaMa: K ritagli, Y s" + tempi delle fasi; interruttore "Evidenzia riempimento" (magenta, resta nella scena salvata).
+- Prova numpy `tools/fill_behind_test.py` (parete inclinata 3 m, scatola 1 m, cilindro 2 m), maxTravel 0,5: pixel vuoti 0,05% (v12: 8,6%); errore parete dietro la scatola 2,7% sullo strato più profondo. Limite: lo strato 1 prolunga dietro l'oggetto la superficie del bordo più vicino (es. il cilindro), la parete giusta arriva con lo strato 2. A 1 m l'errore sale al 5,6%.
+- **Da provare sul telefono**: Interno, "Quanto ti muovi" 50 cm, "Evidenzia riempimento" attivo; foto di una persona o di un oggetto vicino; nel visore spostarsi di lato di 30–50 cm. Chiedere il messaggio di stato (strati, ritagli LaMa, tempi) e se restano buchi neri o aloni.
+- Ancora fuori: buchi ai bordi dell'inquadratura ("Espandi il mondo").
 
 ### 4. Import PLY di Scaniverse: "Header start missing"
 - `PLYReader` vuole l'intestazione esattamente "ply\n"; serve il file dell'utente per vedere com'è (forse "\r\n" o un formato diverso).
