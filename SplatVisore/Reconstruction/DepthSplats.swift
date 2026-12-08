@@ -44,6 +44,20 @@ enum DepthSplats {
         var longSide: Int = 1280
         /// Unità del mondo per metro.
         var worldScale: Float = 10
+        /// Quanto ci si sposta al massimo con la testa (metri): decide quanto sfondo ricostruire.
+        var maxTravel: Float = 0.5
+        /// Strati nascosti al massimo (es. persona davanti a una sedia davanti a una parete = 2).
+        var maxLayers: Int = 2
+        /// Colora di magenta gli splat degli strati nascosti (diagnostica).
+        var highlightFill: Bool = false
+    }
+
+    /// Tempi delle fasi del riempimento (secondi).
+    struct Timings {
+        var rings: Double = 0
+        var depth: Double = 0
+        var lama: Double = 0
+        var splats: Double = 0
     }
 
     enum DepthSplatError: LocalizedError {
@@ -53,10 +67,27 @@ enum DepthSplats {
 
     struct Output {
         let buffer: MetalBuffer<EncodedSplatPoint>
-        /// Splat dello strato di sfondo (dietro i bordi degli oggetti).
-        let background: Int
+        /// Splat di ogni strato nascosto (dietro i bordi degli oggetti), dal più vicino.
+        let layerSplats: [Int]
+        /// Ritagli passati a LaMa (tutti gli strati).
+        let lamaCrops: Int
         /// true se i colori dello sfondo sono stati ridipinti da LaMa.
         let inpainted: Bool
+        /// Passo degli strati nascosti (2 = un pixel su quattro, per il tetto di splat).
+        let hiddenStep: Int
+        let timings: Timings
+
+        var background: Int { layerSplats.reduce(0, +) }
+    }
+
+    /// Uno strato nascosto: zona da ricostruire, profondità e colori dello sfondo dietro.
+    struct Layer {
+        var mask: [Bool]
+        var depth: [Float]
+        var colors: [UInt8]
+        var count: Int
+        var crops: Int
+        var inpainted: Bool
     }
 
     /// - metric: allineamento in metri dalla coppia stereo (se nil, si usa `settings.scene`).
@@ -77,19 +108,39 @@ enum DepthSplats {
         var z = metricDepth(depth, width: gw, height: gh, scene: settings.scene, metric: metric)
         snapEdges(&z, width: gw, height: gh)
 
-        // Strato di sfondo: cosa c'è dietro i bordi degli oggetti, visibile muovendo la testa.
-        let ring = occludedRing(z: z, width: gw, height: gh, radius: max(8, Int(0.04 * Float(max(gw, gh)))))
-        var backgroundColors: [UInt8]?
-        if let inpainter, ring.count > 0 {
-            backgroundColors = try? inpainter.inpaint(image: image, mask: ring.mask, gridWidth: gw, gridHeight: gh)
+        // Strati nascosti: cosa c'è dietro i bordi degli oggetti, visibile muovendo la testa.
+        // Ogni strato lavora sull'immagine e sulla profondità "composte" del precedente
+        // (primo piano tolto nella zona riempita), e solo dentro la zona riempita prima.
+        var timings = Timings()
+        var layers: [Layer] = []
+        var compositeColors = rgba
+        var compositeDepth = z
+        var allowed = [Bool](repeating: true, count: gw * gh)
+        for _ in 0..<max(0, settings.maxLayers) {
+            guard let layer = fillLayer(rgba: compositeColors, z: compositeDepth, allowed: allowed,
+                                        width: gw, height: gh, focal: focal, maxTravel: settings.maxTravel,
+                                        inpainter: inpainter, timings: &timings) else { break }
+            layers.append(layer)
+            for i in 0..<(gw * gh) where layer.mask[i] {
+                compositeDepth[i] = layer.depth[i]
+                compositeColors[i * 4] = layer.colors[i * 4]
+                compositeColors[i * 4 + 1] = layer.colors[i * 4 + 1]
+                compositeColors[i * 4 + 2] = layer.colors[i * 4 + 2]
+            }
+            allowed = layer.mask
         }
+        let splatStart = Date()
+
+        // Tetto: gli splat nascosti non superano il 60% dei visibili; altrimenti passo 2×2, raggio doppio.
+        let hiddenTotal = layers.reduce(0) { $0 + $1.count }
+        let step = Float(hiddenTotal) > 0.6 * Float(gw * gh) ? 2 : 1
 
         let s = settings.worldScale
         let shC0 = SplatPoint.Color.SH_C0
         let identity = simd_quatf(ix: 0, iy: 0, iz: 0, r: 1)
         let cx = Float(gw) / 2
         let cy = Float(gh) / 2
-        let buffer = try MetalBuffer<EncodedSplatPoint>(device: device, capacity: gw * gh + ring.count)
+        let buffer = try MetalBuffer<EncodedSplatPoint>(device: device, capacity: gw * gh + hiddenTotal)
         var written = 0
         for y in 0..<gh {
             for x in 0..<gw {
@@ -108,47 +159,125 @@ enum DepthSplats {
                                                            scale: SIMD3(radius, radius, radius * 0.3),
                                                            rotation: identity)
                 written += 1
+            }
+        }
 
-                // Dietro questo pixel (se fa parte del bordo di un oggetto) c'è lo sfondo.
-                guard ring.mask[i] else { continue }
-                let behind = ring.depth[i]
-                let bgPixel = behind / focal
-                let bgPosition = SIMD3<Float>((Float(x) + 0.5 - cx) * bgPixel,
-                                              -(Float(y) + 0.5 - cy) * bgPixel,
-                                              -behind) * s
-                let source = backgroundColors.map { ($0, i) } ?? (rgba, Int(ring.seed[i]))
-                let bgColor = SIMD3<Float>(Float(source.0[source.1 * 4]), Float(source.0[source.1 * 4 + 1]),
-                                           Float(source.0[source.1 * 4 + 2])) / 255
-                let bgRadius = 0.7 * bgPixel * s
-                buffer.values[written] = EncodedSplatPoint(position: bgPosition,
-                                                           colorSH0: (bgColor - 0.5) / shC0,
-                                                           opacity: 0.98,
-                                                           scale: SIMD3(bgRadius, bgRadius, bgRadius * 0.3),
-                                                           rotation: identity)
-                written += 1
+        // Strati nascosti: un disco per pixel come sopra (o uno ogni 2×2 col raggio doppio).
+        let magenta = SIMD3<Float>(1, 0, 1)
+        for layer in layers {
+            for y in stride(from: 0, to: gh, by: step) {
+                for x in stride(from: 0, to: gw, by: step) {
+                    let i = y * gw + x
+                    guard layer.mask[i] else { continue }
+                    let behind = layer.depth[i]
+                    let bgPixel = behind / focal
+                    let bgPosition = SIMD3<Float>((Float(x) + 0.5 - cx) * bgPixel,
+                                                  -(Float(y) + 0.5 - cy) * bgPixel,
+                                                  -behind) * s
+                    let bgColor = settings.highlightFill ? magenta
+                        : SIMD3<Float>(Float(layer.colors[i * 4]), Float(layer.colors[i * 4 + 1]),
+                                       Float(layer.colors[i * 4 + 2])) / 255
+                    let bgRadius = 0.7 * bgPixel * s * Float(step)
+                    buffer.values[written] = EncodedSplatPoint(position: bgPosition,
+                                                               colorSH0: (bgColor - 0.5) / shC0,
+                                                               opacity: 0.98,
+                                                               scale: SIMD3(bgRadius, bgRadius, bgRadius * 0.3),
+                                                               rotation: identity)
+                    written += 1
+                }
             }
         }
         buffer.count = written
-        return Output(buffer: buffer, background: ring.count, inpainted: backgroundColors != nil)
+        timings.splats = Date().timeIntervalSince(splatStart)
+
+        let perLayer = layers.map { layer -> Int in
+            guard step > 1 else { return layer.count }
+            var n = 0
+            for y in stride(from: 0, to: gh, by: step) {
+                for x in stride(from: 0, to: gw, by: step) where layer.mask[y * gw + x] { n += 1 }
+            }
+            return n
+        }
+        return Output(buffer: buffer,
+                      layerSplats: perLayer,
+                      lamaCrops: layers.reduce(0) { $0 + $1.crops },
+                      inpainted: !layers.isEmpty && layers.allSatisfy(\.inpainted),
+                      hiddenStep: step,
+                      timings: timings)
     }
 
-    /// Pixel in primo piano vicini a un salto di profondità (entro `radius` pixel dal bordo):
-    /// dietro di loro va ricostruito lo sfondo. Per ognuno: profondità dello sfondo e pixel
-    /// di sfondo da cui prendere il colore se LaMa non c'è.
-    private static func occludedRing(z: [Float], width w: Int, height h: Int, radius: Int)
-        -> (mask: [Bool], depth: [Float], seed: [Int32], count: Int) {
-        var mask = [Bool](repeating: false, count: w * h)
-        var depth = [Float](repeating: 0, count: w * h)
+    /// Uno strato del riempimento dietro i bordi ("3D Photography using Context-aware Layered
+    /// Depth Inpainting", Shih et al. 2020, solo l'idea, reimplementata):
+    /// 1. zona nascosta lungo ogni bordo di profondità, larga quanto si scopre spostandosi di `maxTravel`;
+    /// 2. profondità dello sfondo interpolata dal contesto vicino;
+    /// 3. colori da LaMa a risoluzione piena (o colore allungato se LaMa manca).
+    /// `allowed`: dove può stare la zona (tutto per il primo strato, la zona precedente per gli altri).
+    /// Stessa logica di tools/fill_behind_test.py.
+    static func fillLayer(rgba: [UInt8], z: [Float], allowed: [Bool], width w: Int, height h: Int,
+                          focal: Float, maxTravel: Float, inpainter: Inpainter?,
+                          timings: inout Timings) -> Layer? {
+        var start = Date()
+        let ring = occludedRing(z: z, allowed: allowed, width: w, height: h, focal: focal, maxTravel: maxTravel)
+        timings.rings += Date().timeIntervalSince(start)
+        guard ring.count > 0 else { return nil }
+
+        start = Date()
+        let depth = backgroundDepth(z: z, mask: ring.mask, far: ring.far,
+                                    sources: ring.sources, sourceFar: ring.sourceFar, width: w, height: h)
+        timings.depth += Date().timeIntervalSince(start)
+
+        start = Date()
+        var colors: [UInt8]
+        var crops = 0
+        var inpainted = false
+        if let inpainter, let result = try? inpainter.inpaint(rgba: rgba, width: w, height: h, mask: ring.mask) {
+            colors = result.colors
+            crops = result.crops
+            inpainted = true
+        } else {
+            // Senza LaMa: colore del pixel di sfondo da cui parte la zona.
+            colors = rgba
+            for i in 0..<(w * h) where ring.mask[i] {
+                let j = Int(ring.seed[i]) * 4
+                colors[i * 4] = rgba[j]
+                colors[i * 4 + 1] = rgba[j + 1]
+                colors[i * 4 + 2] = rgba[j + 2]
+            }
+        }
+        timings.lama += Date().timeIntervalSince(start)
+        return Layer(mask: ring.mask, depth: depth, colors: colors, count: ring.count,
+                     crops: crops, inpainted: inpainted)
+    }
+
+    /// Raggio della zona nascosta dietro un bordo: quanto si scopre spostando la testa di
+    /// `maxTravel` (più un 20%), tra 8 pixel e il 35% del lato lungo.
+    static func ringRadius(near zn: Float, far zf: Float, focal: Float, maxTravel: Float, longSide: Int) -> Int {
+        let r = (1.2 * focal * maxTravel * (1 / zn - 1 / zf)).rounded()
+        return Int(min(max(r, 8), Float(Int(0.35 * Float(longSide)))))
+    }
+
+    /// Pixel in primo piano vicini a un salto di profondità: dietro di loro va ricostruito lo sfondo.
+    /// BFS in ordine di distanza: un pixel va al bordo più vicino, ma ogni seme avanza solo entro
+    /// il proprio raggio (`ringRadius`); dove si ferma, proseguono i semi con raggio maggiore.
+    /// Per ogni pixel: profondità del lato lontano (`far`) e pixel di sfondo di partenza (`seed`).
+    /// `sources`/`sourceFar`: pixel di sfondo accanto ai semi e loro profondità.
+    private static func occludedRing(z: [Float], allowed: [Bool], width w: Int, height h: Int,
+                                     focal: Float, maxTravel: Float)
+        -> (mask: [Bool], far: [Float], seed: [Int32], sources: [Int], sourceFar: [Float], count: Int) {
+        var far = [Float](repeating: 0, count: w * h)
         var seed = [Int32](repeating: 0, count: w * h)
-        var distance = [Int16](repeating: -1, count: w * h)
+        var remaining = [Int32](repeating: -1, count: w * h)
         var queue: [Int] = []
+        var sources: [Int] = []
+        var sourceFar: [Float] = []
         queue.reserveCapacity(w * h / 8)
+        let longSide = max(w, h)
 
         for y in 1..<(h - 1) {
             for x in 1..<(w - 1) {
                 let p = y * w + x
                 let zp = z[p]
-                guard zp > 0 else { continue }
+                guard zp > 0, allowed[p] else { continue }
                 var farthest: Float = 0
                 var farIndex = -1
                 for q in [p - 1, p + 1, p - w, p + w] where z[q] > zp * 1.08 && z[q] > farthest {
@@ -156,11 +285,13 @@ enum DepthSplats {
                     farIndex = q
                 }
                 guard farIndex >= 0 else { continue }
-                mask[p] = true
-                depth[p] = farthest
+                far[p] = farthest
                 seed[p] = Int32(farIndex)
-                distance[p] = 0
+                remaining[p] = Int32(ringRadius(near: zp, far: farthest, focal: focal,
+                                                maxTravel: maxTravel, longSide: longSide))
                 queue.append(p)
+                sources.append(farIndex)
+                sourceFar.append(farthest)
             }
         }
 
@@ -168,20 +299,137 @@ enum DepthSplats {
         while head < queue.count {
             let p = queue[head]
             head += 1
-            let d = Int(distance[p])
-            guard d < radius else { continue }
+            let r = remaining[p]
+            guard r > 0 else { continue }
             let x = p % w
             let y = p / w
             for (q, ok) in [(p - 1, x > 0), (p + 1, x < w - 1), (p - w, y > 0), (p + w, y < h - 1)] where ok {
-                guard distance[q] < 0, z[q] > 0, z[q] * 1.08 < depth[p] else { continue }
-                mask[q] = true
-                depth[q] = depth[p]
+                guard allowed[q], remaining[q] < 0, z[q] > 0, z[q] * 1.08 < far[p] else { continue }
+                remaining[q] = r - 1
+                far[q] = far[p]
                 seed[q] = seed[p]
-                distance[q] = Int16(d + 1)
                 queue.append(q)
             }
         }
-        return (mask, depth, seed, queue.count)
+        let mask = remaining.map { $0 >= 0 }
+        return (mask, far, seed, sources, sourceFar, queue.count)
+    }
+
+    /// Gruppo di profondità (fasce larghe il 25%): ogni gruppo si interpola a parte,
+    /// così lo sfondo di una sedia non si mescola con la parete dietro.
+    private static func depthGroup(_ z: Float) -> Int {
+        Int((log(max(z, 1e-6)) / log(1.25)).rounded(.down))
+    }
+
+    /// Profondità dello sfondo nella zona nascosta: disparità (1/z) interpolata a piramide
+    /// (push-pull) partendo solo dai pixel di sfondo vicini ai bordi del proprio gruppo, collegati
+    /// senza attraversare altri salti e non più vicini di 0,9 × la profondità del lato lontano.
+    /// Vincolo: sfondo ≥ 1,08 × primo piano.
+    private static func backgroundDepth(z: [Float], mask: [Bool], far: [Float], sources: [Int], sourceFar: [Float],
+                                        width w: Int, height h: Int) -> [Float] {
+        var out = [Float](repeating: 0, count: w * h)
+        let reach = max(8, Int(0.02 * Float(max(w, h))))
+        var members: [Int: [Int]] = [:]
+        for i in 0..<(w * h) where mask[i] { members[depthGroup(far[i]), default: []].append(i) }
+        var groupSources: [Int: [Int]] = [:]
+        for k in sources.indices { groupSources[depthGroup(sourceFar[k]), default: []].append(sources[k]) }
+
+        for (group, pixels) in members {
+            var groupMask = [Bool](repeating: false, count: w * h)
+            var zMin = Float.greatestFiniteMagnitude
+            for i in pixels {
+                groupMask[i] = true
+                zMin = min(zMin, far[i])
+            }
+            let limit = 0.9 * zMin
+
+            // Contesto: BFS dai pixel di sfondo accanto ai semi, senza attraversare salti (8%).
+            var distance = [Int32](repeating: -1, count: w * h)
+            var queue: [Int] = []
+            for q in groupSources[group] ?? [] where distance[q] < 0 && !groupMask[q] && z[q] >= limit {
+                distance[q] = 0
+                queue.append(q)
+            }
+            var head = 0
+            while head < queue.count {
+                let p = queue[head]
+                head += 1
+                guard distance[p] < Int32(reach) else { continue }
+                let x = p % w
+                let y = p / w
+                for (q, ok) in [(p - 1, x > 0), (p + 1, x < w - 1), (p - w, y > 0), (p + w, y < h - 1)] where ok {
+                    guard distance[q] < 0, !groupMask[q], z[q] >= limit,
+                          max(z[q], z[p]) < 1.08 * min(z[q], z[p]) else { continue }
+                    distance[q] = distance[p] + 1
+                    queue.append(q)
+                }
+            }
+
+            var value = [Float](repeating: 0, count: w * h)
+            var weight = [Float](repeating: 0, count: w * h)
+            var anyKnown = false
+            for i in 0..<(w * h) {
+                let known = queue.isEmpty ? (!mask[i] && z[i] >= limit && z[i] > 0) : distance[i] >= 0
+                guard known else { continue }
+                value[i] = 1 / max(z[i], 1e-6)
+                weight[i] = 1
+                anyKnown = true
+            }
+            let disparity = anyKnown ? pushPull(value, weight, width: w, height: h) : value
+            for i in pixels {
+                let behind = anyKnown ? 1 / max(disparity[i], 1e-6) : far[i]
+                out[i] = max(behind, 1.08 * z[i])
+            }
+        }
+        return out
+    }
+
+    /// Interpolazione a piramide: dove weight < 1 il valore viene dal livello più grosso
+    /// (media pesata dei pixel noti), ingrandito in modo bilineare.
+    static func pushPull(_ value: [Float], _ weight: [Float], width w: Int, height h: Int) -> [Float] {
+        if w <= 1 || h <= 1 {
+            var sv: Float = 0
+            var sw: Float = 0
+            for i in value.indices {
+                sv += value[i] * weight[i]
+                sw += weight[i]
+            }
+            return [Float](repeating: sw > 0 ? sv / sw : 0, count: value.count)
+        }
+        let w2 = (w + 1) / 2
+        let h2 = (h + 1) / 2
+        var coarseValue = [Float](repeating: 0, count: w2 * h2)
+        var coarseWeight = [Float](repeating: 0, count: w2 * h2)
+        for y in 0..<h {
+            for x in 0..<w {
+                let i = y * w + x
+                let c = (y / 2) * w2 + x / 2
+                coarseValue[c] += value[i] * weight[i]
+                coarseWeight[c] += weight[i]
+            }
+        }
+        for c in 0..<(w2 * h2) {
+            coarseValue[c] = coarseWeight[c] > 0 ? coarseValue[c] / coarseWeight[c] : 0
+            coarseWeight[c] = min(coarseWeight[c], 1)
+        }
+        let coarse = pushPull(coarseValue, coarseWeight, width: w2, height: h2)
+
+        var out = value
+        for y in 0..<h {
+            let fy = min(max((Float(y) + 0.5) / 2 - 0.5, 0), Float(h2 - 1))
+            let y0 = Int(fy), y1 = min(y0 + 1, h2 - 1), ty = fy - Float(y0)
+            for x in 0..<w {
+                let i = y * w + x
+                let wt = weight[i]
+                guard wt < 1 else { continue }
+                let fx = min(max((Float(x) + 0.5) / 2 - 0.5, 0), Float(w2 - 1))
+                let x0 = Int(fx), x1 = min(x0 + 1, w2 - 1), tx = fx - Float(x0)
+                let up = (coarse[y0 * w2 + x0] * (1 - tx) + coarse[y0 * w2 + x1] * tx) * (1 - ty)
+                    + (coarse[y1 * w2 + x0] * (1 - tx) + coarse[y1 * w2 + x1] * tx) * ty
+                out[i] = wt * value[i] + (1 - wt) * up
+            }
+        }
+        return out
     }
 
     /// Colori sRGB (RGBA, 8 bit) della foto ridimensionata alla griglia.

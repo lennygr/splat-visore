@@ -22,6 +22,11 @@ Resolution-robust Large Mask Inpainting with Fourier Convolutions (Suvorov et al
 Apache License 2.0. Conversione Core ML Dadm-n/lama-dilated-coreml (palettizzata a 6 bit),
 scaricata durante la build in `SplatVisore/Models/LaMa.mlpackage`, senza modifiche.
 
+## Riempimento dietro gli oggetti — solo l'idea
+Lo schema a strati di `DepthSplats.fillLayer` segue l'idea dell'articolo "3D Photography using
+Context-aware Layered Depth Inpainting" (Shih et al., CVPR 2020), reimplementata da zero.
+Nessun codice né peso dal loro repository (MIT, ma include EdgeConnect, CC BY-NC 4.0: non commerciale).
+
 ## SHARP (Apple) — non incluso
 Il modello va scaricato a parte. Licenza Apple Machine Learning Research Model: solo ricerca,
 uso commerciale escluso. Conversione Core ML: pearsonkyle/Sharp-coreml.

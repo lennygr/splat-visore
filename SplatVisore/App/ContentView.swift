@@ -19,6 +19,8 @@ struct ContentView: View {
     @AppStorage("importFlip") private var importFlip: Bool = true
     @AppStorage("method") private var method: ReconMethod = .depth
     @AppStorage("depthScene") private var depthScene: DepthSplats.Scene = .mixed
+    @AppStorage("maxTravel") private var maxTravel: Double = 0.5
+    @AppStorage("highlightFill") private var highlightFill: Bool = false
 
     var body: some View {
         NavigationStack {
@@ -60,6 +62,12 @@ struct ContentView: View {
                             ForEach(DepthSplats.Scene.allCases) { scene in
                                 Text(scene.label).tag(scene)
                             }
+                        }
+                        .disabled(model.isWorking)
+                        Picker("Quanto ti muovi", selection: $maxTravel) {
+                            Text("25 cm").tag(0.25)
+                            Text("50 cm").tag(0.5)
+                            Text("1 m").tag(1.0)
                         }
                         .disabled(model.isWorking)
                     }
@@ -164,6 +172,7 @@ struct ContentView: View {
                     Toggle("Guarda e pizzica", isOn: $pinchGesture)
                         .disabled(!positionTracking)
                     Toggle("Modello del collo", isOn: $neckModel)
+                    Toggle("Evidenzia riempimento", isOn: $highlightFill)
                     Text("Visore: Google Cardboard V1. Nel visore: tocca lo schermo per ricentrare, tieni premuto per camminare in avanti, tocca con due dita per uscire. Il movimento reale usa la fotocamera posteriore: lasciala scoperta e stai in un ambiente illuminato. Guarda e pizzica: con la mano davanti alla fotocamera, pizzica e tieni per camminare dove guardi, pizzica due volte per ricentrare; il mirino diventa verde quando ti vede pizzicare.")
                         .font(.caption).foregroundStyle(.secondary)
                 }
@@ -175,7 +184,7 @@ struct ContentView: View {
             Task {
                 switch method {
                 case .depth:
-                    await model.processDepth(item, scene: depthScene)
+                    await model.processDepth(item, scene: depthScene, maxTravel: maxTravel, highlightFill: highlightFill)
                 case .sharp:
                     await model.process(item, keepFraction: keepFraction, compute: compute)
                 }

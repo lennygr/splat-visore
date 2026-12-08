@@ -102,7 +102,8 @@ final class AppModel: ObservableObject {
     }
 
     /// Foto -> Depth Anything -> una gaussiana per pixel -> salvataggio -> visore.
-    func processDepth(_ item: PhotosPickerItem, scene: DepthSplats.Scene) async {
+    func processDepth(_ item: PhotosPickerItem, scene: DepthSplats.Scene,
+                      maxTravel: Double = 0.5, highlightFill: Bool = false) async {
         guard let device else { lastError = "Metal non disponibile."; return }
         isWorking = true
         lastError = nil
@@ -140,7 +141,8 @@ final class AppModel: ObservableObject {
 
             setPhase("2/2 Calcolo la profondità, lo sfondo nascosto e la scena…")
             let start = Date()
-            let settings = DepthSplats.Settings(scene: scene, worldScale: ViewerSettings().worldScale)
+            let settings = DepthSplats.Settings(scene: scene, worldScale: ViewerSettings().worldScale,
+                                                maxTravel: Float(maxTravel), highlightFill: highlightFill)
             let (output, stereo) = try await Task.detached(priority: .userInitiated) {
                 let depth = try depthModel.predict(photo.image)
                 let stereo = photo.isSpatial ? StereoDepth.fit(photo: photo, disparity: depth) : nil
@@ -176,9 +178,16 @@ final class AppModel: ObservableObject {
             } else {
                 depthSource = "ambiente \(scene.label)"
             }
-            let backgroundSource = output.inpainted ? "ridipinto da LaMa" : "colore allungato"
-            status = String(format: "Fatto in %.1f s: %ld splat (%@; sfondo nascosto: %ld, %@).",
-                            seconds, buffer.count, depthSource, output.background, backgroundSource)
+            // Diagnostica del riempimento dietro gli oggetti (l'utente non può fare debug).
+            let t = output.timings
+            let lama = output.inpainted
+                ? String(format: "LaMa: %ld ritagli, %.1f s", output.lamaCrops, t.lama)
+                : (inpainter == nil ? "LaMa: assente, colore allungato" : "LaMa: non riuscito, colore allungato")
+            status = String(format: "Fatto in %.1f s: %ld splat (%@). Strati: %ld, nascosti: %ld splat (%@%@), %@. Fasi: bordi %.1f s, profondità %.1f s, splat %.1f s.",
+                            seconds, buffer.count, depthSource, output.layerSplats.count, output.background,
+                            output.layerSplats.map(String.init).joined(separator: " + "),
+                            output.hiddenStep > 1 ? ", passo 2×2" : "", lama,
+                            t.rings, t.depth, t.splats)
             activeScene = LoadedScene(name: meta.name, splats: buffer)
         } catch {
             lastError = error.localizedDescription
