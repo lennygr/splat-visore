@@ -70,7 +70,23 @@ public final class SplatRenderer: @unchecked Sendable {
 
         var splatCount: UInt32
         var indexedSplatCount: UInt32
+
+        // [SplatVisore] Nebbia (vedi ShaderCommon.h)
+        var fogR: Float = 0
+        var fogG: Float = 0
+        var fogB: Float = 0
+        var fogInvDistance: Float = 0
+        var fogBoost: Float = 0
+        var cullDistance: Float = 0
     }
+
+    /// [SplatVisore] Nebbia: colore lineare (0–1) e distanza D in unità del mondo (0 = spenta).
+    public var fogColor: SIMD3<Float> = .zero
+    public var fogDistance: Float = 0
+    /// [SplatVisore] Infittimento della nebbia (0–1), es. fuori dalla zona percorribile.
+    public var fogBoost: Float = 0
+    /// [SplatVisore] Distanza (unità del mondo) oltre cui gli splat non si disegnano; 0 = nessun limite.
+    public var cullDistance: Float = 0
 
     // Keep in sync with Shaders.metal : UniformsArray
     struct UniformsArray {
@@ -644,7 +660,13 @@ public final class SplatRenderer: @unchecked Sendable {
                                     tanHalfFovY: tanHalfFovY,
                                     chunkCount: chunkCount,
                                     splatCount: splatCount,
-                                    indexedSplatCount: indexedSplatCount)
+                                    indexedSplatCount: indexedSplatCount,
+                                    fogR: fogColor.x,
+                                    fogG: fogColor.y,
+                                    fogB: fogColor.z,
+                                    fogInvDistance: fogDistance > 0 ? 1 / fogDistance : 0,
+                                    fogBoost: fogBoost,
+                                    cullDistance: cullDistance)
             renderState.uniforms.pointee.setUniforms(index: i, uniforms)
         }
     }

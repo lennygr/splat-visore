@@ -76,6 +76,7 @@ struct VRView: UIViewRepresentable {
                 base = MotionHeadTracker()
             }
             let tracker = WalkingTracker(inner: base)
+            tracker.zone = scene.zone
             self.tracker = tracker
             tracker.start()
             if settings.pinchGesture, arTracker != nil {
@@ -87,7 +88,8 @@ struct VRView: UIViewRepresentable {
                     let renderer = try await StereoRenderer.make(device: device, view: view,
                                                                  splats: scene.splats,
                                                                  settings: settings,
-                                                                 tracker: tracker)
+                                                                 tracker: tracker,
+                                                                 fog: scene.fog)
                     self.renderer = renderer
                     view.delegate = renderer
                     renderer.mtkView(view, drawableSizeWillChange: view.drawableSize)

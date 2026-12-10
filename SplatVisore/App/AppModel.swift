@@ -10,6 +10,26 @@ struct LoadedScene: Identifiable {
     let id = UUID()
     let name: String
     let splats: MetalBuffer<EncodedSplatPoint>
+    /// v15: nebbia (colore dove non c'è niente, distanza nei mondi) e zona percorribile dei mondi.
+    var fog: StereoRenderer.Fog? = nil
+    var zone: WalkZone? = nil
+}
+
+/// Pausa e annullamento di "Crea mondo", letti dal calcolo in background.
+final class WorldControl: @unchecked Sendable {
+    private let lock = NSLock()
+    private var paused = false
+    private var cancelled = false
+
+    var pause: Bool {
+        get { lock.lock(); defer { lock.unlock() }; return paused }
+        set { lock.lock(); paused = newValue; lock.unlock() }
+    }
+
+    var cancel: Bool {
+        get { lock.lock(); defer { lock.unlock() }; return cancelled }
+        set { lock.lock(); cancelled = newValue; lock.unlock() }
+    }
 }
 
 /// Come ricostruire la scena da una foto.
@@ -38,6 +58,14 @@ final class AppModel: ObservableObject {
     @Published var lastError: String?
     @Published var scenes: [SavedScene] = SceneStore.list()
     @Published var activeScene: LoadedScene?
+    /// "Crea mondo": avanzamento, lavoro in sospeso, modalità notte.
+    @Published var worldProgress: WorldBuilder.Progress?
+    @Published var worldPending: WorldBuilder.State? = WorldBuilder.pending()
+    @Published var nightMode = false {
+        didSet { applyNightMode() }
+    }
+    let worldControl = WorldControl()
+    private var savedBrightness: CGFloat?
 
     let device: MTLDevice? = MTLCreateSystemDefaultDevice()
     private var sharp: SharpModel?
@@ -165,13 +193,20 @@ final class AppModel: ObservableObject {
             let formatter = DateFormatter()
             formatter.dateStyle = .short
             formatter.timeStyle = .short
+            let basis = output.basis
             let meta = SavedScene(id: UUID(),
                                   name: "Foto 3D \(formatter.string(from: Date()))",
                                   date: Date(),
                                   splatCount: buffer.count,
                                   isSpatial: photo.isSpatial,
-                                  baselineMeters: photo.baselineMeters)
+                                  baselineMeters: photo.baselineMeters,
+                                  fogColor: [basis.fogColor.x, basis.fogColor.y, basis.fogColor.z],
+                                  fogDistance: nil,
+                                  isWorld: false,
+                                  hasBasis: true,
+                                  sceneKind: scene.rawValue)
             try SceneStore.save(buffer, meta: meta)
+            try? SceneStore.saveBasis(basis, for: meta.id)
             scenes = SceneStore.list()
 
             let depthSource: String
@@ -184,16 +219,109 @@ final class AppModel: ObservableObject {
             }
             // Diagnostica del riempimento dietro gli oggetti (l'utente non può fare debug).
             let t = output.timings
-            status = String(format: "Fatto in %.1f s: %ld splat (%@). %@ Strati: %ld, nascosti: %ld splat (%@%@). Fasi: bordi %.1f s, profondità liscia %.1f s, splat %.1f s.",
+            let floorText = basis.floor.map { String(format: "pavimento trovato (camera a %.2f m)", $0.d) }
+                ?? "pavimento non trovato"
+            let gridText = String(format: "Griglia %ld×%ld, scartati a pelle %ld (%.1f%%), %@, dischi stesi sul pavimento %ld. ",
+                                  basis.width, basis.height, output.skinCount,
+                                  100 * Double(output.skinCount) / Double(max(1, basis.width * basis.height)),
+                                  floorText, output.floorCount)
+            status = gridText + String(format: "Fatto in %.1f s: %ld splat (%@). %@ Strati: %ld, nascosti: %ld splat (%@%@). Fasi: bordi %.1f s, profondità liscia %.1f s, splat %.1f s.",
                             seconds, buffer.count, depthSource, Self.fillSummary(fill, output: output),
                             output.layerSplats.count, output.background,
                             output.layerSplats.map(String.init).joined(separator: " + "),
                             output.hiddenStep > 1 ? ", passo 2×2" : "",
                             t.rings, t.depth, t.splats)
-            activeScene = LoadedScene(name: meta.name, splats: buffer)
+            activeScene = LoadedScene(name: meta.name, splats: buffer,
+                                      fog: StereoRenderer.Fog(color: basis.fogColor, distance: nil))
         } catch {
             lastError = error.localizedDescription
             status = "Errore durante: \(status)"
+        }
+    }
+
+    // MARK: - Crea mondo
+
+    /// Zona e viste per la foto scelta (per mostrare la stima del tempo prima di iniziare).
+    func planWorld(_ scene: SavedScene, viewStep: Double, highlight: Bool,
+                   variant: MoebiusVariant) -> WorldBuilder.State? {
+        var settings = WorldBuilder.Settings()
+        settings.viewStep = Float(viewStep)
+        settings.highlight = highlight
+        settings.variant = variant.rawValue
+        settings.worldScale = ViewerSettings().worldScale
+        do {
+            return try WorldBuilder.prepare(source: scene, settings: settings)
+        } catch {
+            lastError = error.localizedDescription
+            return nil
+        }
+    }
+
+    /// Stima del tempo (secondi) per `views` viste, dall'ultima misura (15 s/vista la prima volta).
+    static func worldEstimate(views: Int) -> Double {
+        let perView = UserDefaults.standard.double(forKey: "world.secondsPerView")
+        return Double(views) * (perView > 0 ? perView : 15)
+    }
+
+    /// Avvia (o riprende) "Crea mondo". Lavora con l'app aperta e lo schermo acceso; se l'app va in
+    /// background si mette in pausa (`worldControl.pause`) e al ritorno riprende da dove era.
+    func runWorld(_ state: WorldBuilder.State, isNew: Bool) async {
+        guard !isWorking else { return }
+        isWorking = true
+        lastError = nil
+        UIApplication.shared.isIdleTimerDisabled = true
+        // Memoria: niente modelli della foto mentre lavorano Moebius e Depth Anything.
+        depthModel = nil
+        lama = nil
+        sharp = nil
+        if isNew { WorldBuilder.start(state) }
+        worldPending = state
+        worldControl.cancel = false
+        setPhase("Crea mondo: carico la scena (\(state.views.count) viste)…")
+        let control = worldControl
+        defer {
+            isWorking = false
+            phaseStart = nil
+            worldProgress = nil
+            nightMode = false
+            UIApplication.shared.isIdleTimerDisabled = false
+        }
+        do {
+            let (meta, summary) = try await Task.detached(priority: .userInitiated) { [weak self] in
+                let builder = try WorldBuilder(state: state)
+                let meta = try builder.run(progress: { progress in
+                    Task { @MainActor in
+                        self?.worldProgress = progress
+                        self?.status = "Vista \(progress.view)/\(progress.total) — \(progress.phase.rawValue)…"
+                    }
+                }, pause: { control.pause }, cancel: { control.cancel })
+                return (meta, builder.summary(totalSplats: meta.splatCount))
+            }.value
+            WorldBuilder.discardPending()
+            worldPending = nil
+            scenes = SceneStore.list()
+            status = summary
+            open(meta)
+        } catch {
+            lastError = error.localizedDescription
+            status = "Crea mondo interrotto: puoi riprenderlo o scartarlo."
+            worldPending = WorldBuilder.pending()
+        }
+    }
+
+    func discardWorld() {
+        WorldBuilder.discardPending()
+        worldPending = nil
+    }
+
+    /// Modalità notte: schermo al minimo (nero con l'avanzamento), per lasciarlo in carica.
+    private func applyNightMode() {
+        if nightMode {
+            if savedBrightness == nil { savedBrightness = UIScreen.main.brightness }
+            UIScreen.main.brightness = 0.02
+        } else if let saved = savedBrightness {
+            UIScreen.main.brightness = saved
+            savedBrightness = nil
         }
     }
 
@@ -381,7 +509,12 @@ final class AppModel: ObservableObject {
         guard let device else { return }
         do {
             let buffer = try SceneStore.load(scene, device: device)
-            activeScene = LoadedScene(name: scene.name, splats: buffer)
+            var fog: StereoRenderer.Fog?
+            if let c = scene.fogColor, c.count == 3 {
+                fog = StereoRenderer.Fog(color: SIMD3(c[0], c[1], c[2]), distance: scene.fogDistance)
+            }
+            activeScene = LoadedScene(name: scene.name, splats: buffer, fog: fog,
+                                      zone: scene.isWorld == true ? SceneStore.loadZone(scene.id) : nil)
         } catch {
             lastError = error.localizedDescription
         }

@@ -13,7 +13,8 @@ struct ViewerSettings {
     var positionTracking: Bool = true
     /// "Guarda e pizzica": pizzico tenuto = cammina, doppio pizzico = ricentra (serve ARKit).
     var pinchGesture: Bool = true
-    /// Risoluzione delle texture degli occhi rispetto all'altezza dello schermo.
+    /// Risoluzione delle texture degli occhi rispetto alla densità nativa dello schermo al centro
+    /// della lente (v15: 1,0 = un pixel della texture per pixel dello schermo).
     var renderScale: Float = 1.0
     /// Deve coincidere con GaussianConversion.Settings.worldScale.
     var worldScale: Float = 10
@@ -59,11 +60,25 @@ final class StereoRenderer: NSObject, MTKViewDelegate {
     private var drawableSize: CGSize = .zero
     private var needsLayout = true
 
+    /// Nebbia della scena: colore sRGB (0–1) dove non c'è niente e distanza D in metri (nil = solo colore).
+    struct Fog {
+        var color: SIMD3<Float>
+        var distance: Float?
+    }
+
+    private var fog: Fog?
+    /// Frame rate: media mobile dell'intervallo tra i frame e distanza di taglio degli splat lontani.
+    private var lastFrameTime: CFTimeInterval?
+    private var frameInterval: Double = 1.0 / 60
+    private var lastAdjust: CFTimeInterval = 0
+    private(set) var cullDistance: Float = 0
+
     static func make(device: MTLDevice,
                      view: MTKView,
                      splats: MetalBuffer<EncodedSplatPoint>,
                      settings: ViewerSettings,
-                     tracker: HeadPoseProvider) async throws -> StereoRenderer {
+                     tracker: HeadPoseProvider,
+                     fog: Fog? = nil) async throws -> StereoRenderer {
         view.device = device
         view.colorPixelFormat = .bgra8Unorm_srgb
         view.depthStencilPixelFormat = .invalid
@@ -72,18 +87,33 @@ final class StereoRenderer: NSObject, MTKViewDelegate {
         view.clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
 
         let amplification = device.supportsVertexAmplificationCount(2)
+        // Dove non c'è niente: colore di nebbia (lineare, la texture è sRGB) invece del nero.
+        let clear: MTLClearColor
+        if let fog {
+            let linear = FogColor.linear(fog.color)
+            clear = MTLClearColor(red: Double(linear.x), green: Double(linear.y), blue: Double(linear.z), alpha: 1)
+        } else {
+            clear = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
+        }
         let splatRenderer = try SplatRenderer(device: device,
                                               colorFormat: view.colorPixelFormat,
                                               depthFormat: .invalid,
                                               sampleCount: 1,
                                               maxViewCount: amplification ? 2 : 1,
                                               maxSimultaneousRenders: maxFramesInFlight * 2,
-                                              highQualityDepth: false)
+                                              highQualityDepth: false,
+                                              clearColor: clear)
+        if let fog {
+            splatRenderer.fogColor = FogColor.linear(fog.color)
+            splatRenderer.fogDistance = (fog.distance ?? 0) * settings.worldScale
+        }
         let chunk = SplatChunk(splats: splats)
         await splatRenderer.addChunk(chunk)
 
-        return try StereoRenderer(device: device, view: view, splatRenderer: splatRenderer,
-                                  useAmplification: amplification, settings: settings, tracker: tracker)
+        let renderer = try StereoRenderer(device: device, view: view, splatRenderer: splatRenderer,
+                                          useAmplification: amplification, settings: settings, tracker: tracker)
+        renderer.fog = fog
+        return renderer
     }
 
     private init(device: MTLDevice, view: MTKView, splatRenderer: SplatRenderer,
@@ -148,8 +178,14 @@ final class StereoRenderer: NSObject, MTKViewDelegate {
             return (positions: p, uvs: uv, indices: idx, count: mesh.indices.count)
         }
 
-        // Texture degli occhi: quadrate (campo visivo 80°×80° con Cardboard V1).
-        eyeSize = max(256, Int(Float(height) * settings.renderScale))
+        // Texture degli occhi: quadrate (campo visivo 80°×80° con Cardboard V1), alla densità nativa
+        // dello schermo al centro della lente (v15): 1 unità di tangente = distanza schermo–lente in
+        // pixel dello schermo. iPhone 17 Pro: 760 px per tangente × 1,68 = 1276 px (v14: 1206, 0,95×).
+        let pixelsPerTan = settings.viewer.screenToLensDistance / 0.0254 * DisplayInfo.dpi
+        let fov = lens.fieldOfView(.left)
+        let tanSpan = max(tan(fov[0]) + tan(fov[1]), tan(fov[2]) + tan(fov[3]))
+        eyeSize = max(256, Int((pixelsPerTan * tanSpan * settings.renderScale).rounded(.up)))
+        Self.log.info("Occhio: \(self.eyeSize) px (nativo al centro \(pixelsPerTan * tanSpan) px, schermo \(width)×\(height))")
         let desc = MTLTextureDescriptor()
         desc.textureType = .type2DArray
         desc.arrayLength = 2
@@ -184,6 +220,11 @@ final class StereoRenderer: NSObject, MTKViewDelegate {
         let pose = tracker.currentPose(interfaceOrientation: orientation)
             ?? HeadPose(orientation: simd_quatf(angle: 0, axis: SIMD3(0, 1, 0)), position: .zero)
         let viewports = Eye.allCases.map { viewport(for: $0, pose: pose, lens: lens) }
+        // Fuori dalla zona percorribile la nebbia si infittisce (piena a 0,5 m dal bordo).
+        if fog != nil, let walking = tracker as? WalkingTracker {
+            splatRenderer.fogBoost = min(1, walking.outsideDistance / 0.5)
+        }
+        adaptDetail()
 
         var rendered = false
         do {
@@ -215,6 +256,28 @@ final class StereoRenderer: NSObject, MTKViewDelegate {
             commandBuffer.present(drawable)
         }
         commandBuffer.commit()
+    }
+
+    /// Sotto i 50 fps si tolgono prima gli splat lontani (distanza di taglio −15% ogni mezzo secondo,
+    /// fino a 3 m); sopra i 57 fps la distanza risale e oltre 200 m il taglio si spegne.
+    private func adaptDetail() {
+        let now = CACurrentMediaTime()
+        if let last = lastFrameTime {
+            let dt = min(now - last, 0.25)
+            frameInterval = 0.9 * frameInterval + 0.1 * dt
+        }
+        lastFrameTime = now
+        guard now - lastAdjust > 0.5 else { return }
+        lastAdjust = now
+        let fps = 1 / frameInterval
+        let s = settings.worldScale
+        if fps < 50 {
+            cullDistance = cullDistance == 0 ? 30 * s : max(3 * s, cullDistance * 0.85)
+        } else if fps > 57, cullDistance > 0 {
+            cullDistance *= 1.1
+            if cullDistance > 200 * s { cullDistance = 0 }
+        }
+        splatRenderer.cullDistance = cullDistance
     }
 
     private func viewport(for eye: Eye, pose: HeadPose, lens: CardboardLens) -> SplatRenderer.ViewportDescriptor {

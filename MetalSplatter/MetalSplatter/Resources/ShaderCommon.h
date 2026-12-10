@@ -65,6 +65,15 @@ typedef struct
      */
     uint splatCount;
     uint indexedSplatCount;
+
+    // [SplatVisore] Nebbia: colore (lineare), 1/distanza (unità del mondo; 0 = spenta),
+    // infittimento fuori dalla zona percorribile (0–1), distanza oltre cui gli splat non si disegnano (0 = mai).
+    float fogR;
+    float fogG;
+    float fogB;
+    float fogInvDistance;
+    float fogBoost;
+    float cullDistance;
 } Uniforms;
 
 typedef struct

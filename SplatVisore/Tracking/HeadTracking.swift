@@ -177,6 +177,10 @@ final class WalkingTracker: HeadPoseProvider {
     var isWalking = false
     /// Velocità di camminata in metri al secondo.
     var speed: Float = 0.8
+    /// v15: zona percorribile del mondo (nil = nessun limite).
+    var zone: WalkZone?
+    /// Distanza (m) della testa fuori dalla zona percorribile, prima dell'arresto morbido.
+    private(set) var outsideDistance: Float = 0
     private var offset: SIMD3<Float> = .zero
     private var lastTime: CFTimeInterval?
 
@@ -214,10 +218,32 @@ final class WalkingTracker: HeadPoseProvider {
             forward.y = 0
             let length = simd_length(forward)
             if length > 1e-3 {
-                offset += forward / length * speed * dt
+                let step = forward / length * speed * dt
+                // Camminando non si esce dalla zona: il passo vale solo se non allontana dal bordo.
+                if let zone {
+                    let before = zone.nearest(x: pose.position.x + offset.x, z: pose.position.z + offset.z).outside
+                    let after = zone.nearest(x: pose.position.x + offset.x + step.x,
+                                             z: pose.position.z + offset.z + step.z).outside
+                    if after <= max(before, 0) || after < 0.05 { offset += step }
+                } else {
+                    offset += step
+                }
             }
         }
         pose.position += offset
+        // Fuori dalla zona (spostamento reale): la posizione si ferma dolcemente al bordo
+        // (al massimo 0,3 m oltre), e la nebbia si infittisce (StereoRenderer).
+        if let zone {
+            let nearest = zone.nearest(x: pose.position.x, z: pose.position.z)
+            outsideDistance = nearest.outside
+            if nearest.outside > 0 {
+                let p = SIMD2<Float>(pose.position.x, pose.position.z)
+                let direction = (p - nearest.point) / nearest.outside
+                let soft = nearest.point + direction * (0.3 * tanh(nearest.outside / 0.3))
+                pose.position.x = soft.x
+                pose.position.z = soft.y
+            }
+        }
         return pose
     }
 }

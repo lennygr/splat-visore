@@ -163,6 +163,13 @@ FragmentIn splatVertex(Splat splat,
         return out;
     }
 
+    // [SplatVisore] Splat lontani non disegnati quando il frame rate scende (cullDistance > 0).
+    float viewDistance = length(viewPosition3);
+    if (uniforms.cullDistance > 0 && viewDistance > uniforms.cullDistance) {
+        out.position = float4(1, 1, 0, 1);
+        return out;
+    }
+
     half3 srgbColor;
     if (shDegree == SHDegree0) {
         // Fast path for SH0
@@ -211,7 +218,16 @@ FragmentIn splatVertex(Splat splat,
     out.relativePosition = kBoundsRadius * relativeCoordinates;
 
     // Convert from sRGB to linear to match Metal expectations for shader color output
-    out.color = half4(sRGBToLinear(srgbColor), splat.color.a);
+    half3 linearColor = sRGBToLinear(srgbColor);
+    // [SplatVisore] Nebbia a distanza: mescola verso il colore di nebbia con 1 − exp(−d/D),
+    // più fitta fuori dalla zona percorribile (fogBoost).
+    if (uniforms.fogInvDistance > 0 || uniforms.fogBoost > 0) {
+        float fog = 1 - exp(-viewDistance * uniforms.fogInvDistance);
+        fog = 1 - (1 - fog) * (1 - clamp(uniforms.fogBoost, 0.0f, 1.0f));
+        half3 fogColor = half3(uniforms.fogR, uniforms.fogG, uniforms.fogB);
+        linearColor = mix(linearColor, fogColor, half(fog));
+    }
+    out.color = half4(linearColor, splat.color.a);
     return out;
 }
 

@@ -85,3 +85,19 @@ extension EncodedSplatPoint {
 
 @available(*, deprecated, renamed: "EncodedSplatPoint")
 public typealias EncodedSplat = EncodedSplatPoint
+
+// [SplatVisore] Aggiunta: lettura dei campi, per trasformare (livellare) e analizzare le scene salvate.
+extension EncodedSplatPoint {
+    /// Posizione nel mondo.
+    public var positionVector: SIMD3<Float> { SIMD3(position.x, position.y, position.z) }
+    /// Coefficienti SH di grado 0 (NON colore sRGB: colore = 0,5 + SH_C0 · sh0).
+    public var sh0: SIMD3<Float> { SIMD3(Float(colorSH0.r), Float(colorSH0.g), Float(colorSH0.b)) }
+    /// Opacità lineare.
+    public var opacityValue: Float { Float(colorSH0.a) }
+    /// Covarianza 3D (simmetrica).
+    public var covarianceMatrix: simd_float3x3 {
+        let a = Float(covA.x), b = Float(covA.y), c = Float(covA.z)
+        let d = Float(covB.x), e = Float(covB.y), f = Float(covB.z)
+        return simd_float3x3(columns: (SIMD3(a, b, c), SIMD3(b, d, e), SIMD3(c, e, f)))
+    }
+}

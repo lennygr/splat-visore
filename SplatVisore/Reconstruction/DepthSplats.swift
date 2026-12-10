@@ -40,8 +40,14 @@ enum DepthSplats {
 
     struct Settings {
         var scene: Scene = .mixed
-        /// Lato lungo della griglia di gaussiane (1280 -> circa 1,2 milioni di splat, come SHARP).
-        var longSide: Int = 1280
+        /// v15: griglia alla risoluzione della foto (fino a 2048 di lato lungo, ~3,1 milioni di pixel).
+        var longSide: Int = 2048
+        /// Pixel massimi della griglia (sotto il tetto di memoria).
+        var maxGridPixels: Int = 3_200_000
+        /// Splat massimi in tutto (visibili + strati nascosti); oltre, gli strati vanno a passo 2×2.
+        var maxSplats: Int = 4_500_000
+        /// Raggio (sigma) del disco rispetto all'impronta del pixel (tools/world_test.py: 0,6).
+        var discRadius: Float = 0.6
         /// Unità del mondo per metro.
         var worldScale: Float = 10
         /// Quanto ci si sposta al massimo con la testa (metri): decide quanto sfondo ricostruire.
@@ -79,8 +85,26 @@ enum DepthSplats {
         /// Passo degli strati nascosti (2 = un pixel su quattro, per il tetto di splat).
         let hiddenStep: Int
         let timings: Timings
+        /// Dati della foto per "Crea mondo" (profondità della griglia, focale, pavimento, nebbia).
+        let basis: PhotoBasis
+        /// Splat scartati perché "a pelle" (quasi paralleli al raggio della foto).
+        let skinCount: Int
+        /// Splat del pavimento stesi lungo il pavimento.
+        let floorCount: Int
 
         var background: Int { layerSplats.reduce(0, +) }
+    }
+
+    /// Quello che serve a "Crea mondo" della foto: profondità della griglia (metri, prima dello scarto
+    /// delle pelli), focale in pixel della griglia, pavimento e colore di nebbia (sRGB 0–1).
+    struct PhotoBasis {
+        var width: Int
+        var height: Int
+        var focal: Float
+        var depth: [Float]
+        var floor: FloorPlane?
+        var fogColor: SIMD3<Float>
+        var scene: Scene
     }
 
     /// Uno strato nascosto: zona da ricostruire, profondità e colori dello sfondo dietro.
@@ -103,14 +127,24 @@ enum DepthSplats {
                                 metric: StereoDepth.Fit? = nil,
                                 fill: FillModels? = nil,
                                 device: MTLDevice) throws -> Output {
-        let scale = min(1, Double(settings.longSide) / Double(max(image.width, image.height)))
+        let scale = min(1, Double(settings.longSide) / Double(max(image.width, image.height)),
+                        (Double(settings.maxGridPixels) / Double(image.width * image.height)).squareRoot())
         let gw = max(2, Int((Double(image.width) * scale).rounded()))
         let gh = max(2, Int((Double(image.height) * scale).rounded()))
         let focal = Float((focalLengthPixels > 0 ? focalLengthPixels : 0.8 * Double(max(image.width, image.height))) * scale)
 
         let rgba = try colors(image, width: gw, height: gh)
-        var z = metricDepth(depth, width: gw, height: gh, scene: settings.scene, metric: metric)
-        snapEdges(&z, width: gw, height: gh)
+        // v15: disparità ingrandita guidata dal colore (i salti cadono sui bordi veri della foto),
+        // poi i pixel "volanti" entro 2 px da un salto vanno al lato più vicino.
+        let guided = guidedDisparity(depth, rgba: rgba, width: gw, height: gh)
+        var z = metricDepth(depth, guided: guided, width: gw, height: gh, scene: settings.scene, metric: metric)
+        snapEdges(&z, width: gw, height: gh, radius: 2)
+
+        // Pavimento (RANSAC) e splat "a pelle" (tools/world_test.py).
+        let floor = FloorPlane.detect(z: z, width: gw, height: gh, focal: focal)
+        let floorMask = floor?.inliers(z: z, width: gw, height: gh, focal: focal)
+            ?? [Bool](repeating: false, count: gw * gh)
+        let skin = skinMask(z: z, width: gw, height: gh, focal: focal, floor: floorMask)
 
         // Strati nascosti: cosa c'è dietro i bordi degli oggetti, visibile muovendo la testa.
         // Ogni strato lavora sull'immagine e sulla profondità "composte" del precedente
@@ -136,9 +170,10 @@ enum DepthSplats {
         fill?.finish()
         let splatStart = Date()
 
-        // Tetto: gli splat nascosti non superano il 60% dei visibili; altrimenti passo 2×2, raggio doppio.
+        // Tetto: gli splat nascosti non superano il 60% dei visibili né il tetto totale;
+        // altrimenti passo 2×2, raggio doppio.
         let hiddenTotal = layers.reduce(0) { $0 + $1.count }
-        let step = Float(hiddenTotal) > 0.6 * Float(gw * gh) ? 2 : 1
+        let step = Float(hiddenTotal) > 0.6 * Float(gw * gh) || gw * gh + hiddenTotal > settings.maxSplats ? 2 : 1
 
         let s = settings.worldScale
         let shC0 = SplatPoint.Color.SH_C0
@@ -147,17 +182,47 @@ enum DepthSplats {
         let cy = Float(gh) / 2
         let buffer = try MetalBuffer<EncodedSplatPoint>(device: device, capacity: gw * gh + hiddenTotal)
         var written = 0
+        var skinCount = 0
+        var floorCount = 0
+        let k = settings.discRadius
         for y in 0..<gh {
             for x in 0..<gw {
                 let i = y * gw + x
+                if skin[i] {
+                    // Scartato: diventa un buco, coperto dagli strati nascosti e da "Crea mondo".
+                    skinCount += 1
+                    continue
+                }
                 let depthMeters = z[i]
                 let pixel = depthMeters / focal
                 // OpenCV: x destra, y giù, z avanti -> progetto: y su, avanti = -z
                 let X = (Float(x) + 0.5 - cx) * pixel
                 let Y = (Float(y) + 0.5 - cy) * pixel
-                let position = SIMD3<Float>(X, -Y, -depthMeters) * s
-                let radius = 0.7 * pixel * s
+                let meters = SIMD3<Float>(X, -Y, -depthMeters)
+                let position = meters * s
+                let radius = k * pixel * s
                 let color = SIMD3<Float>(Float(rgba[i * 4]), Float(rgba[i * 4 + 1]), Float(rgba[i * 4 + 2])) / 255
+                if floorMask[i], let floor {
+                    // Pavimento: disco steso lungo il pavimento, allungato lungo il raggio (al massimo 4×).
+                    let n = floor.normal
+                    let ray = simd_normalize(meters)
+                    var along = ray - simd_dot(ray, n) * n
+                    let length = simd_length(along)
+                    if length > 1e-4 {
+                        along /= length
+                        let side = simd_cross(n, along)
+                        let stretch = min(1 / max(abs(simd_dot(ray, n)), 1e-3), 4)
+                        let rotation = simd_quatf(simd_float3x3(columns: (along, side, n)))
+                        buffer.values[written] = EncodedSplatPoint(position: position,
+                                                                   colorSH0: (color - 0.5) / shC0,
+                                                                   opacity: 0.98,
+                                                                   scale: SIMD3(radius * stretch, radius, radius * 0.3),
+                                                                   rotation: rotation)
+                        written += 1
+                        floorCount += 1
+                        continue
+                    }
+                }
                 buffer.values[written] = EncodedSplatPoint(position: position,
                                                            colorSH0: (color - 0.5) / shC0,
                                                            opacity: 0.98,
@@ -182,7 +247,7 @@ enum DepthSplats {
                     let bgColor = settings.highlightFill ? magenta
                         : SIMD3<Float>(Float(layer.colors[i * 4]), Float(layer.colors[i * 4 + 1]),
                                        Float(layer.colors[i * 4 + 2])) / 255
-                    let bgRadius = 0.7 * bgPixel * s * Float(step)
+                    let bgRadius = k * bgPixel * s * Float(step)
                     buffer.values[written] = EncodedSplatPoint(position: bgPosition,
                                                                colorSH0: (bgColor - 0.5) / shC0,
                                                                opacity: 0.98,
@@ -203,12 +268,17 @@ enum DepthSplats {
             }
             return n
         }
+        let basis = PhotoBasis(width: gw, height: gh, focal: focal, depth: z, floor: floor,
+                               fogColor: FogColor.from(rgba: rgba, count: gw * gh), scene: settings.scene)
         return Output(buffer: buffer,
                       layerSplats: perLayer,
                       lamaCrops: layers.reduce(0) { $0 + $1.crops },
                       inpainted: !layers.isEmpty && layers.allSatisfy(\.inpainted),
                       hiddenStep: step,
-                      timings: timings)
+                      timings: timings,
+                      basis: basis,
+                      skinCount: skinCount,
+                      floorCount: floorCount)
     }
 
     /// Uno strato del riempimento dietro i bordi ("3D Photography using Context-aware Layered
@@ -465,8 +535,9 @@ enum DepthSplats {
         return data
     }
 
-    /// Disparità relativa -> metri, campionata (bilineare) sulla griglia.
-    private static func metricDepth(_ depth: DepthMap, width: Int, height: Int, scene: Scene,
+    /// Disparità relativa -> metri sulla griglia. `guided`: disparità già ingrandita sulla griglia
+    /// (guidedDisparity); gli estremi robusti si calcolano sulla mappa originale.
+    private static func metricDepth(_ depth: DepthMap, guided: [Float], width: Int, height: Int, scene: Scene,
                                     metric: StereoDepth.Fit?) -> [Float] {
         // Estremi robusti (2° e 98° percentile) per ignorare pochi pixel anomali.
         let step = max(1, depth.values.count / 100_000)
@@ -485,23 +556,9 @@ enum DepthSplats {
         let invNear = 1 / near
         let invFar = 1 / far
         var z = [Float](repeating: far, count: width * height)
-        let sx = Float(depth.width) / Float(width)
-        let sy = Float(depth.height) / Float(height)
         for y in 0..<height {
-            let fy = min(max((Float(y) + 0.5) * sy - 0.5, 0), Float(depth.height - 1))
-            let y0 = Int(fy)
-            let y1 = min(y0 + 1, depth.height - 1)
-            let ty = fy - Float(y0)
             for x in 0..<width {
-                let fx = min(max((Float(x) + 0.5) * sx - 0.5, 0), Float(depth.width - 1))
-                let x0 = Int(fx)
-                let x1 = min(x0 + 1, depth.width - 1)
-                let tx = fx - Float(x0)
-                let a = depth.values[y0 * depth.width + x0]
-                let b = depth.values[y0 * depth.width + x1]
-                let c = depth.values[y1 * depth.width + x0]
-                let d = depth.values[y1 * depth.width + x1]
-                var disparity = (a * (1 - tx) + b * tx) * (1 - ty) + (c * (1 - tx) + d * tx) * ty
+                var disparity = guided[y * width + x]
                 if !disparity.isFinite { disparity = lo }
                 if let metric {
                     // Metri veri dalla coppia stereo (oltre 80 m: sfondo lontano).
@@ -694,27 +751,176 @@ enum DepthSplats {
         return out
     }
 
-    /// Dove la profondità salta di più del 10% nel vicinato 3×3, il pixel va sul lato più vicino.
-    /// I valori ≤ 0 (profondità non valida) vengono ignorati.
-    static func snapEdges(_ z: inout [Float], width: Int, height: Int) {
+    /// Dove la profondità salta di più del 10% nel vicinato (2r+1)×(2r+1), il pixel va sul lato
+    /// più vicino (minimo o massimo del vicinato): i pixel "volanti" a metà tra primo piano e sfondo
+    /// spariscono. I valori ≤ 0 (profondità non valida) vengono ignorati. Minimo e massimo separabili.
+    static func snapEdges(_ z: inout [Float], width w: Int, height h: Int, radius r: Int = 1) {
+        guard w > 2 * r, h > 2 * r else { return }
+        let n = w * h
+        var rowMin = [Float](repeating: .greatestFiniteMagnitude, count: n)
+        var rowMax = [Float](repeating: 0, count: n)
+        for y in 0..<h {
+            for x in 0..<w {
+                var lo = Float.greatestFiniteMagnitude
+                var hi: Float = 0
+                for xx in max(0, x - r)...min(w - 1, x + r) {
+                    let v = z[y * w + xx]
+                    guard v > 0 else { continue }
+                    lo = min(lo, v)
+                    hi = max(hi, v)
+                }
+                rowMin[y * w + x] = lo
+                rowMax[y * w + x] = hi
+            }
+        }
         let source = z
-        for y in 1..<(height - 1) {
-            for x in 1..<(width - 1) {
-                let v = source[y * width + x]
+        for y in 0..<h {
+            for x in 0..<w {
+                let v = source[y * w + x]
                 guard v > 0 else { continue }
                 var zMin = Float.greatestFiniteMagnitude
                 var zMax: Float = 0
-                for dy in -1...1 {
-                    for dx in -1...1 {
-                        let n = source[(y + dy) * width + x + dx]
-                        guard n > 0 else { continue }
-                        zMin = min(zMin, n)
-                        zMax = max(zMax, n)
-                    }
+                for yy in max(0, y - r)...min(h - 1, y + r) {
+                    zMin = min(zMin, rowMin[yy * w + x])
+                    zMax = max(zMax, rowMax[yy * w + x])
                 }
-                guard zMax - zMin > 0.1 * zMin else { continue }
-                z[y * width + x] = (v - zMin) < (zMax - v) ? zMin : zMax
+                guard zMax > 0, zMax - zMin > 0.1 * zMin else { continue }
+                z[y * w + x] = (v - zMin) < (zMax - v) ? zMin : zMax
             }
         }
+    }
+
+    /// Ingrandimento della disparità di Depth Anything guidato dal colore (joint bilateral upsampling):
+    /// per ogni pixel della griglia, media dei 3×3 campioni a bassa risoluzione attorno, pesata per
+    /// distanza (sigma 0,8 pixel bassi) e somiglianza di colore con il campione (sigma 0,08).
+    /// Così il salto di profondità cade sul bordo vero dell'immagine e non viene sfumato.
+    static func guidedDisparity(_ depth: DepthMap, rgba: [UInt8], width w: Int, height h: Int) -> [Float] {
+        let lw = depth.width, lh = depth.height
+        // Colori medi della foto su ogni pixel della mappa di profondità.
+        var low = [Float](repeating: 0, count: lw * lh * 3)
+        for j in 0..<lh {
+            let y0 = j * h / lh, y1 = max(y0 + 1, (j + 1) * h / lh)
+            for i in 0..<lw {
+                let x0 = i * w / lw, x1 = max(x0 + 1, (i + 1) * w / lw)
+                var r: Float = 0, g: Float = 0, b: Float = 0
+                for y in y0..<min(y1, h) {
+                    for x in x0..<min(x1, w) {
+                        let k = (y * w + x) * 4
+                        r += Float(rgba[k]); g += Float(rgba[k + 1]); b += Float(rgba[k + 2])
+                    }
+                }
+                let count = Float((min(y1, h) - y0) * (min(x1, w) - x0)) * 255
+                low[(j * lw + i) * 3] = r / count
+                low[(j * lw + i) * 3 + 1] = g / count
+                low[(j * lw + i) * 3 + 2] = b / count
+            }
+        }
+        let spatial: Float = 1 / (2 * 0.8 * 0.8)
+        let range: Float = 1 / (2 * 0.08 * 0.08)
+        let sx = Float(lw) / Float(w)
+        let sy = Float(lh) / Float(h)
+        var out = [Float](repeating: .nan, count: w * h)
+        for y in 0..<h {
+            let fy = min(max((Float(y) + 0.5) * sy - 0.5, 0), Float(lh - 1))
+            let cy = Int(fy.rounded())
+            for x in 0..<w {
+                let fx = min(max((Float(x) + 0.5) * sx - 0.5, 0), Float(lw - 1))
+                let cx = Int(fx.rounded())
+                let k = (y * w + x) * 4
+                let r = Float(rgba[k]) / 255, g = Float(rgba[k + 1]) / 255, b = Float(rgba[k + 2]) / 255
+                var num: Float = 0
+                var den: Float = 0
+                for yy in max(0, cy - 1)...min(lh - 1, cy + 1) {
+                    for xx in max(0, cx - 1)...min(lw - 1, cx + 1) {
+                        let v = depth.values[yy * lw + xx]
+                        guard v.isFinite else { continue }
+                        let dy = fy - Float(yy), dx = fx - Float(xx)
+                        let c = (yy * lw + xx) * 3
+                        let dr = r - low[c], dg = g - low[c + 1], db = b - low[c + 2]
+                        let weight = exp(-(dx * dx + dy * dy) * spatial - (dr * dr + dg * dg + db * db) * range) + 1e-12
+                        num += weight * v
+                        den += weight
+                    }
+                }
+                if den > 0 { out[y * w + x] = num / den }
+            }
+        }
+        return out
+    }
+
+    /// Media separabile (2r+1) dei soli vicini continui (salto < 10%): normali meno rumorose.
+    static func edgeAwareSmooth(_ z: [Float], width w: Int, height h: Int, radius r: Int) -> [Float] {
+        var current = z
+        for horizontal in [true, false] {
+            var next = current
+            for y in 0..<h {
+                for x in 0..<w {
+                    let i = y * w + x
+                    let v = current[i]
+                    guard v > 0 else { continue }
+                    var sum: Float = 0
+                    var count: Float = 0
+                    for k in -r...r {
+                        let xx = horizontal ? x + k : x
+                        let yy = horizontal ? y : y + k
+                        guard xx >= 0, xx < w, yy >= 0, yy < h else { continue }
+                        let nb = current[yy * w + xx]
+                        guard nb > 0, abs(nb - v) < 0.1 * v else { continue }
+                        sum += nb
+                        count += 1
+                    }
+                    next[i] = count > 0 ? sum / count : v
+                }
+            }
+            current = next
+        }
+        return current
+    }
+
+    /// Splat "a pelle" (tools/world_test.py skin_mask): normale stimata (dai vicini continui, sulla
+    /// profondità lisciata 7×7) quasi parallela al raggio della foto, cioè angolo normale/raggio > 75°,
+    /// oppure salto relativo > 6% con entrambi i vicini (rampa). Il pavimento non è pelle.
+    static func skinMask(z: [Float], width w: Int, height h: Int, focal: Float, floor: [Bool]) -> [Bool] {
+        let smooth = edgeAwareSmooth(z, width: w, height: h, radius: 3)
+        let cosLimit = cos(Float(75) * .pi / 180)
+        let maxJump: Float = 0.06
+        var skin = [Bool](repeating: false, count: w * h)
+        @inline(__always) func point(_ x: Int, _ y: Int, _ zz: [Float]) -> SIMD3<Float> {
+            FloorPlane.point(x: x, y: y, z: zz[y * w + x], width: w, height: h, focal: focal)
+        }
+        for y in 0..<h {
+            for x in 0..<w {
+                let i = y * w + x
+                let zi = z[i]
+                guard zi > 0, !floor[i] else { continue }
+                // Salto con i vicini (profondità vera): rampa se salta da entrambi i lati.
+                var jumpX = Float.greatestFiniteMagnitude, jumpY = Float.greatestFiniteMagnitude
+                if x > 0, z[i - 1] > 0 { jumpX = min(jumpX, abs(zi - z[i - 1]) / zi) }
+                if x < w - 1, z[i + 1] > 0 { jumpX = min(jumpX, abs(z[i + 1] - zi) / zi) }
+                if y > 0, z[i - w] > 0 { jumpY = min(jumpY, abs(zi - z[i - w]) / zi) }
+                if y < h - 1, z[i + w] > 0 { jumpY = min(jumpY, abs(z[i + w] - zi) / zi) }
+                if (jumpX > maxJump && jumpX < .greatestFiniteMagnitude) || (jumpY > maxJump && jumpY < .greatestFiniteMagnitude) {
+                    skin[i] = true
+                    continue
+                }
+                // Tangenti sulla profondità lisciata, dal lato più continuo.
+                let si = smooth[i]
+                guard si > 0 else { continue }
+                let p = point(x, y, smooth)
+                var tx = SIMD3<Float>.zero, ty = SIMD3<Float>.zero
+                var best = Float.greatestFiniteMagnitude
+                if x < w - 1, smooth[i + 1] > 0, abs(smooth[i + 1] - si) < best { best = abs(smooth[i + 1] - si); tx = point(x + 1, y, smooth) - p }
+                if x > 0, smooth[i - 1] > 0, abs(si - smooth[i - 1]) < best { tx = p - point(x - 1, y, smooth) }
+                best = .greatestFiniteMagnitude
+                if y < h - 1, smooth[i + w] > 0, abs(smooth[i + w] - si) < best { best = abs(smooth[i + w] - si); ty = point(x, y + 1, smooth) - p }
+                if y > 0, smooth[i - w] > 0, abs(si - smooth[i - w]) < best { ty = p - point(x, y - 1, smooth) }
+                let n = simd_cross(tx, ty)
+                let nl = simd_length(n)
+                guard nl > 1e-12 else { continue }
+                let cosAngle = abs(simd_dot(n, p)) / (nl * simd_length(p))
+                if cosAngle < cosLimit { skin[i] = true }
+            }
+        }
+        return skin
     }
 }

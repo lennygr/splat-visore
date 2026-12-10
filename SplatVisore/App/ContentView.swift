@@ -26,6 +26,10 @@ struct ContentView: View {
     @AppStorage("moebiusVariant") private var moebiusVariant: MoebiusVariant = .ftPlaces2
     @AppStorage("moebiusCrops") private var moebiusCrops: Int = 4
     @AppStorage("fillDepthMode") private var fillDepthMode: FillDepthMode = .estimated
+    @AppStorage("worldStep") private var worldStep: Double = 0.75
+    @State private var worldSourceID: UUID?
+    @State private var plannedWorld: WorldBuilder.State?
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
         NavigationStack {
@@ -151,6 +155,8 @@ struct ContentView: View {
                     }
                 }
 
+                worldSection
+
                 Section("Cattura un ambiente") {
                     Button {
                         showCapture = true
@@ -262,6 +268,26 @@ struct ContentView: View {
                 model.lastError = error.localizedDescription
             }
         }
+        .onChange(of: scenePhase) { _, phase in
+            // GPU non disponibile in background: "Crea mondo" si ferma e riprende al ritorno.
+            model.worldControl.pause = phase != .active
+        }
+        .overlay {
+            if model.nightMode {
+                nightOverlay
+            }
+        }
+        .confirmationDialog(plannedWorldTitle, isPresented: Binding(get: { plannedWorld != nil },
+                                                                   set: { if !$0 { plannedWorld = nil } }),
+                            titleVisibility: .visible) {
+            Button("Avvia") {
+                if let state = plannedWorld {
+                    plannedWorld = nil
+                    Task { await model.runWorld(state, isNew: true) }
+                }
+            }
+            Button("Annulla", role: .cancel) { plannedWorld = nil }
+        }
         .fullScreenCover(item: $model.activeScene) { scene in
             VRView(scene: scene, settings: currentSettings) {
                 model.activeScene = nil
@@ -270,6 +296,86 @@ struct ContentView: View {
             .statusBarHidden()
             .persistentSystemOverlays(.hidden)
         }
+    }
+
+    /// Foto con i dati per "Crea mondo" (v15), dalla più recente.
+    private var worldSources: [SavedScene] { model.scenes.filter { $0.hasBasis == true } }
+
+    private var plannedWorldTitle: String {
+        guard let state = plannedWorld else { return "" }
+        let minutes = AppModel.worldEstimate(views: state.views.count) / 60
+        return String(format: "%ld viste su una zona di %.1f m²%@: circa %.0f min. Tieni l'app aperta, meglio in carica.",
+                      state.views.count, state.zone.area,
+                      state.zone.fallback ? " (pavimento non trovato)" : "", max(1, minutes.rounded()))
+    }
+
+    @ViewBuilder
+    private var worldSection: some View {
+        Section("Crea mondo") {
+            if model.isWorking, let progress = model.worldProgress {
+                let remaining = Double(progress.total - progress.view + 1) * progress.secondsPerView
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Vista \(progress.view)/\(progress.total) — \(progress.phase.rawValue)")
+                    ProgressView(value: Double(progress.view - 1), total: Double(max(progress.total, 1)))
+                    Text(String(format: "Tempo stimato: %.0f min", max(1, (remaining / 60).rounded())))
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                Toggle("Modalità notte", isOn: $model.nightMode)
+                Button("Annulla (salva il mondo parziale)", role: .destructive) {
+                    model.worldControl.cancel = true
+                }
+            } else if let pending = model.worldPending, !model.isWorking {
+                Text("Mondo in sospeso da \(pending.sourceName): \(pending.next)/\(pending.views.count) viste.")
+                Button {
+                    Task { await model.runWorld(pending, isNew: false) }
+                } label: {
+                    Label("Riprendi il mondo", systemImage: "play.circle")
+                }
+                Button("Scarta il mondo in sospeso", role: .destructive) { model.discardWorld() }
+            } else if worldSources.isEmpty {
+                Text("Prima crea una foto 3D (Profondità): poi da quella foto si crea un mondo in cui camminare.")
+                    .font(.caption).foregroundStyle(.secondary)
+            } else {
+                Picker("Foto", selection: Binding(get: { worldSourceID ?? worldSources.first?.id },
+                                                  set: { worldSourceID = $0 })) {
+                    ForEach(worldSources) { scene in
+                        Text(scene.name).tag(Optional(scene.id))
+                    }
+                }
+                Picker("Passo dei punti di vista", selection: $worldStep) {
+                    Text("0,5 m").tag(0.5)
+                    Text("0,75 m").tag(0.75)
+                    Text("1 m").tag(1.0)
+                }
+                Button {
+                    let id = worldSourceID ?? worldSources.first?.id
+                    guard let scene = worldSources.first(where: { $0.id == id }) else { return }
+                    plannedWorld = model.planWorld(scene, viewStep: worldStep, highlight: highlightFill,
+                                                   variant: moebiusVariant)
+                } label: {
+                    Label("Crea mondo", systemImage: "globe.europe.africa")
+                }
+                .disabled(model.isWorking)
+                Text("Ricostruisce dove ti puoi muovere: guarda la foto da punti di vista vicini e riempie solo i buchi chiusi dietro gli oggetti (Moebius). Dove la foto non dice nulla resta la nebbia. Lavoro lungo: app aperta, meglio in carica (Modalità notte).")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private var nightOverlay: some View {
+        ZStack {
+            Color.black.ignoresSafeArea()
+            VStack(spacing: 8) {
+                if let progress = model.worldProgress {
+                    Text("Vista \(progress.view)/\(progress.total)")
+                } else {
+                    Text(model.isWorking ? "…" : "Fatto")
+                }
+                Text("Tocca per uscire dalla modalità notte").font(.caption2)
+            }
+            .foregroundStyle(Color(white: 0.25))
+        }
+        .onTapGesture { model.nightMode = false }
     }
 
     private var currentSettings: ViewerSettings {
