@@ -24,7 +24,7 @@ App iOS (Swift, SwiftUI, Metal) per esplorare scene Gaussian splat in un visore 
   ```
 - **Scarica sempre nella cartella Download dell'utente** (`C:\Users\Leonardo Granero\Downloads`), mai in cartelle temporanee.
 - Il repo è pubblico: in alternativa a `gh`, l'IPA si scarica anche da `https://github.com/lennygr/splat-visore/releases/download/latest-build/SplatVisore.ipa` e lo stato della Action si legge dall'API pubblica (i log invece richiedono `gh` autenticato; sul PC `gh` è in `C:\Program Files\GitHub CLI\gh.exe`).
-- Rinomina l'IPA con la versione (ultima consegnata: **v14**, commit b49ef06) e mandalo in chat.
+- Rinomina l'IPA con la versione (ultima consegnata: **v15**, commit fb016cd) e mandalo in chat.
 - L'utente installa con Sideloadly e Apple ID gratuito (firma valida 7 giorni).
 - Nessun test locale possibile: verifica che compili guardando il log della Action (`gh run view --log-failed`). Se `gh` non è autenticato: gli errori di compilazione compaiono come annotazioni, leggibili senza login da `https://api.github.com/repos/lennygr/splat-visore/check-runs/<job_id>/annotations` (job id da `.../actions/runs/<run_id>/jobs`). Per la logica numerica usa script Python/numpy di prova.
 
@@ -33,11 +33,11 @@ App iOS (Swift, SwiftUI, Metal) per esplorare scene Gaussian splat in un visore 
 | Cartella | Contenuto |
 |---|---|
 | `App/` | `AppModel` (pipeline: foto → profondità → splat; import; cattura), `ContentView` (menu), `VRView` (visore, gesti, pizzico) |
-| `Reconstruction/` | `FillModels` (v14: chi riempie cosa, LaMa/Moebius/Depth Anything in memoria, diagnostica), `MoebiusInpainter` (Moebius via MoebiusMLX, varianti, `MoebiusDownloader`), `DepthModel` (Depth Anything V2 Small, ingresso fisso 518×392: le foto verticali vengono ruotate e poi `rotateBack`), `DepthSplats` (mappa di profondità → gaussiane; strati nascosti dietro i bordi con `fillLayer`), `StereoDepth` (scala metrica da foto spaziali con flusso ottico Vision), `Inpainter` (protocollo `CropInpainter` con ritagli comuni + `LaMaInpainter` 512×512), `SplatImporter` (PLY/SPZ/.splat), `SharpModel` (SHARP, solo ricerca) |
+| `Reconstruction/` | `FillModels` (v14: chi riempie cosa, LaMa/Moebius/Depth Anything in memoria, diagnostica), `MoebiusInpainter` (Moebius via MoebiusMLX, varianti, `MoebiusDownloader`), `DepthModel` (Depth Anything V2 Small, ingresso fisso 518×392: le foto verticali vengono ruotate e poi `rotateBack`), `DepthSplats` (mappa di profondità → gaussiane; v15: `guidedDisparity`, `snapEdges` raggio 2, `skinMask`, dischi del pavimento stesi, `PhotoBasis` per Crea mondo; strati nascosti dietro i bordi con `fillLayer`), `WorldGeometry` (`FloorPlane` RANSAC, `WalkZone`, `FogColor`), `WorldBuilder` (Crea mondo, lavoro a passi in Documents/Mondi/lavoro), `StereoDepth` (scala metrica da foto spaziali con flusso ottico Vision), `Inpainter` (protocollo `CropInpainter` con ritagli comuni + `LaMaInpainter` 512×512), `SplatImporter` (PLY/SPZ/.splat), `SharpModel` (SHARP, solo ricerca) |
 | `Capture/` | `CaptureView` (cattura guidata ARKit+LiDAR con 36 pallini), `SceneFusion` (fusione degli scatti in un'unica nuvola di splat, griglia di voxel anti-doppioni) |
-| `Rendering/` | `StereoRenderer` (due occhi, MetalSplatter, amplificazione dei vertici), `CardboardLens` (porting del Cardboard SDK: FOV, mesh di distorsione, modello del collo), `Distortion.metal` |
+| `Rendering/` | `StereoRenderer` (due occhi, MetalSplatter, amplificazione dei vertici; v15: occhi alla densità nativa al centro della lente, nebbia, taglio degli splat lontani sotto 50 fps), `CardboardLens` (porting del Cardboard SDK: FOV, mesh di distorsione, modello del collo), `Distortion.metal` |
 | `Tracking/` | `HeadTracking` (ARKit 6DoF con ricaduta su CoreMotion, `WalkingTracker`), `PinchDetector` (Vision hand pose) |
-| `MetalSplatter/` | fork di MetalSplatter con SplatIO/PLYIO |
+| `MetalSplatter/` | fork di MetalSplatter con SplatIO/PLYIO; v15: nebbia e `cullDistance` nello shader (`SplatProcessing.metal`, `ShaderCommon.h`, `SplatRenderer.swift`), lettura dei campi di `EncodedSplatPoint` (marcati `[SplatVisore]`) |
 
 Convenzioni:
 - Coordinate del progetto: y su, avanti = −z. Da OpenCV (y giù, z avanti) si passa con una rotazione di 180° attorno a x.
@@ -52,6 +52,39 @@ Convenzioni:
 - **Non usare**: SHARP (licenza apple-amlr, solo ricerca: va tolto dalla versione in vendita), Depth Pro / Depth Pro 2, codice Inria 3DGS, pesi Lyra 2.0 (solo ricerca), LichtFeld (GPL-3.0).
 - Fuori gioco: World API di Marble (chiude l'8 gennaio 2027).
 - Crediti in `NOTICE.md`.
+
+## v15: scena da foto e "Crea mondo" (da provare)
+
+Obiettivo dell'utente: CAMMINARE nel mondo creato da una foto (spaziale o normale). Dove la foto non dice nulla: NEBBIA, niente invenzioni; Moebius solo per i buchi chiusi dietro gli oggetti. Difetti della v14 (in ordine): strisce stirate guardando di lato, buchi dietro gli oggetti, poca nitidezza. LaMa e Moebius nella v14: nessuna differenza evidente.
+
+### Parte A — qualità della scena da foto (tutte le foto)
+- Strisce: la causa era la profondità di Depth Anything (518×392) ingrandita in modo bilineare → rampe di 3–5 pixel tra primo piano e sfondo che `snapEdges` 3×3 al 10% non vedeva (ogni passo < 10%). Ora: `guidedDisparity` (joint bilateral 3×3, sigma 0,8 px bassi, colore 0,08), `snapEdges` raggio 2, `skinMask` (normale su profondità lisciata 7×7 solo tra vicini continui, angolo > 75° o salto > 6% su entrambi i lati → scartato; il pavimento RANSAC è esente e i suoi dischi sono stesi lungo il pavimento, allungati al massimo 4×). Gli splat scartati diventano buchi coperti dagli strati v13/v14 e da Crea mondo.
+- Nitidezza, valori v14 → v15: griglia 1280 di lato lungo (~1,2 M splat) → risoluzione della foto (2048, ~3,1 M, tetto 3,2 M pixel e 4,5 M splat con gli strati); disco 0,7 → 0,6 × impronta (MetalSplatter aggiunge 0,3 px² di filtro); occhio 1206 px = 0,95× la densità nativa al centro della lente (760 px per unità di tangente × 1,68) → 1276 px = 1,0×; distorsione già con campionamento lineare. Sotto i 50 fps si tagliano gli splat lontani (30 m, −15% ogni 0,5 s, minimo 3 m).
+- Stato della foto: "Griglia W×H, scartati a pelle K (x%), pavimento trovato (camera a h m), dischi stesi sul pavimento F."
+
+### Parte B — "Crea mondo" (sezione nel menu, dopo la foto 3D)
+- Zona percorribile: pavimento RANSAC (normale entro 35° dall'alto, camera 0,3–3 m sopra, inlier 1 cm + 2% della profondità, ≥ 3%), celle da 0,25 m + margine 0,5 m, raggio massimo 15 m; senza pavimento: disco di 2 m di diametro davanti al punto di scatto. Il mondo viene livellato (normale del pavimento su +y).
+- Viste: griglia sulla zona (passo 0,5/0,75/1 m, predefinito 0,75), senza ostacoli entro 0,35 m, all'altezza della camera; yaw −35°/0°/+35°, 512×512, FOV 60°; dal punto di scatto verso l'esterno, tetto 60 viste; stima del tempo prima di iniziare (ultima misura, 15 s/vista la prima volta).
+- Per vista: z-buffer di dischi (0,75 × impronta, max 12 px), fessure chiuse (≥ 5 vicini su 8, 2 giri), buchi < 0,05% della vista = fessure. CHIUSO se ≥ 70% del contorno tocca pixel noti (il bordo dell'immagine conta come non noto) e ≤ 1% dei pixel (profondità push-pull) cade fuori dalla foto. Solo i chiusi: Moebius (maschera +3 px, pasteBack; senza Moebius LaMa, poi push-pull), guadagno e offset per canale sull'anello. Profondità: Depth Anything su DUE fasce 512×384 (righe 0–383 e 128–511, ognuna per la sua metà; deviazione dalla richiesta: la sola fascia centrale lasciava fuori il 31% dei buchi), `robustAffine` della v14, residuo > 8% o < 200 punti → fascia scartata (vista scartata se lo sono entrambe), poi solo offset per buco sull'anello di 4 px (≥ 40 punti). Sollevamento: dentro la foto e dietro le superfici della foto sotto il disco (finestra di raggio sigma); fino al 5% davanti → spinto 1% dietro lungo il raggio della foto, oltre scartato; voxel anti-doppioni a più livelli; dischi rivolti alla vista; magenta con "Evidenzia riempimento".
+- Nebbia: colore = media della foto schiarita a metà verso il bianco; sfondo di tutte le foto 3D v15; nei mondi anche a distanza 1 − exp(−d/D) con D = 8 m Interno, 20 m Misto, 40 m Esterno (shader di MetalSplatter). Fuori dalla zona la nebbia si infittisce (piena a 0,5 m) e la posizione si ferma dolcemente (al massimo 0,3 m oltre il bordo); camminando col gesto non si esce.
+- Esecuzione: salvataggio dopo ogni vista (Documents/Mondi/lavoro: state.json + generated.bin); app in background → pausa, al ritorno riprende; se l'app si chiude, "Riprendi il mondo". Schermo sempre acceso, "Modalità notte" (nero, luminosità al minimo). Annulla o memoria insufficiente → mondo parziale salvato. Moebius e Depth Anything caricati come nella v14.
+- Salvataggio: scena "Mondo – <data>" con zona (`.zone`), nebbia e `isWorld`. Le foto 3D v15 salvano `.basis` + `.depth` (profondità della griglia) per poter creare il mondo dopo.
+- Stato finale: "Mondo: N viste (S scartate), zona A m², buchi chiusi riempiti X%, nebbia Y% delle direzioni, splat T (generati G); tempi a s/vista, totale c min; memoria di picco M MB. Riempimento: …" + note.
+
+### Prova numpy `tools/world_test.py` (stanza 5×4×2,7 m, tavolo e sedia, una foto 400×300, viste 128×128)
+- Profondità "Depth Anything": disparità vera a 1/2,5 della risoluzione, scala/offset ±20%, rumore 3%.
+- v14 (bilineare, aggancio 3×3, raggio 0,7): PSNR dal punto di scatto 30,13 dB, splat a pelle 833 (0,7%). v15: scartati 313 (0,3%), a pelle rimasti 0; pavimento: camera 1,44 m (vera 1,50, la differenza è la distorsione della profondità), errore della normale 4,2°.
+- Raggio del disco: 0,5 → 31,6 dB, 0,6 → 30,1, 0,65 → 29,5, 0,7 → 28,9 (prima di Crea mondo). Limite: i vicini più vicini su superfici inclinate coprono ~47% del pixel (filtro 0,3 px² di MetalSplatter); con la profondità VERA il PSNR è 29,0.
+- Crea mondo con oracolo: zona 9,9 m², 27 viste (0 scartate), buchi chiusi riempiti 100%, PSNR dal punto di scatto 30,13 dB (soglia 30) OK, 50 posizioni: pixel nei buchi chiusi 0,52% → 0,34% (p90 0,95%, soglia 1%) OK, errore di profondità delle zone generate 2,6% medio (soglia 5%) OK, splat generati fuori dalla foto 0 OK. Push-pull: stessi numeri geometrici, PSNR 30,13 dB.
+- Limite della prova: la stanza vista da 1,5 m ha pochi buchi chiusi; l'inpainter vero (Moebius) non è eseguibile in Python.
+
+### Da provare sul telefono (v15)
+- Stessa foto della garage prima (v14) e dopo: guardare di lato (strisce), camminare 1–2 m, "Evidenzia riempimento" attivo; poi Crea mondo dalla stessa foto e camminare nella zona.
+- Chiedere: messaggio di stato della foto (griglia, scarti, pavimento) e di Crea mondo (viste, tempi, memoria, note), fps percepiti, se la nebbia ai bordi va bene, se l'arresto al bordo della zona è naturale.
+
+## Roadmap
+- v16: panorama (più direzioni da una posizione).
+- v17: più foto / video (VGGT-1B-Commercial da valutare per pose e profondità).
 
 ## Problemi aperti (feedback sulla v11)
 
