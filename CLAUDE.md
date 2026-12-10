@@ -24,16 +24,16 @@ App iOS (Swift, SwiftUI, Metal) per esplorare scene Gaussian splat in un visore 
   ```
 - **Scarica sempre nella cartella Download dell'utente** (`C:\Users\Leonardo Granero\Downloads`), mai in cartelle temporanee.
 - Il repo è pubblico: in alternativa a `gh`, l'IPA si scarica anche da `https://github.com/lennygr/splat-visore/releases/download/latest-build/SplatVisore.ipa` e lo stato della Action si legge dall'API pubblica (i log invece richiedono `gh` autenticato; sul PC `gh` è in `C:\Program Files\GitHub CLI\gh.exe`).
-- Rinomina l'IPA con la versione (ultima consegnata: **v13**, commit 82c614c) e mandalo in chat.
+- Rinomina l'IPA con la versione (ultima consegnata: **v14**, commit b49ef06) e mandalo in chat.
 - L'utente installa con Sideloadly e Apple ID gratuito (firma valida 7 giorni).
-- Nessun test locale possibile: verifica che compili guardando il log della Action (`gh run view --log-failed`). Per la logica numerica usa script Python/numpy di prova.
+- Nessun test locale possibile: verifica che compili guardando il log della Action (`gh run view --log-failed`). Se `gh` non è autenticato: gli errori di compilazione compaiono come annotazioni, leggibili senza login da `https://api.github.com/repos/lennygr/splat-visore/check-runs/<job_id>/annotations` (job id da `.../actions/runs/<run_id>/jobs`). Per la logica numerica usa script Python/numpy di prova.
 
 ## Architettura
 
 | Cartella | Contenuto |
 |---|---|
 | `App/` | `AppModel` (pipeline: foto → profondità → splat; import; cattura), `ContentView` (menu), `VRView` (visore, gesti, pizzico) |
-| `Reconstruction/` | `DepthModel` (Depth Anything V2 Small, ingresso fisso 518×392: le foto verticali vengono ruotate e poi `rotateBack`), `DepthSplats` (mappa di profondità → gaussiane; strati nascosti dietro i bordi con `fillLayer`), `StereoDepth` (scala metrica da foto spaziali con flusso ottico Vision), `Inpainter` (LaMa 512×512, a ritagli sulla griglia), `SplatImporter` (PLY/SPZ/.splat), `SharpModel` (SHARP, solo ricerca) |
+| `Reconstruction/` | `FillModels` (v14: chi riempie cosa, LaMa/Moebius/Depth Anything in memoria, diagnostica), `MoebiusInpainter` (Moebius via MoebiusMLX, varianti, `MoebiusDownloader`), `DepthModel` (Depth Anything V2 Small, ingresso fisso 518×392: le foto verticali vengono ruotate e poi `rotateBack`), `DepthSplats` (mappa di profondità → gaussiane; strati nascosti dietro i bordi con `fillLayer`), `StereoDepth` (scala metrica da foto spaziali con flusso ottico Vision), `Inpainter` (protocollo `CropInpainter` con ritagli comuni + `LaMaInpainter` 512×512), `SplatImporter` (PLY/SPZ/.splat), `SharpModel` (SHARP, solo ricerca) |
 | `Capture/` | `CaptureView` (cattura guidata ARKit+LiDAR con 36 pallini), `SceneFusion` (fusione degli scatti in un'unica nuvola di splat, griglia di voxel anti-doppioni) |
 | `Rendering/` | `StereoRenderer` (due occhi, MetalSplatter, amplificazione dei vertici), `CardboardLens` (porting del Cardboard SDK: FOV, mesh di distorsione, modello del collo), `Distortion.metal` |
 | `Tracking/` | `HeadTracking` (ARKit 6DoF con ricaduta su CoreMotion, `WalkingTracker`), `PinchDetector` (Vision hand pose) |
@@ -47,7 +47,8 @@ Convenzioni:
 
 ## Licenze
 
-- Ok per la vendita: Depth Anything V2 Small (Apache 2.0), LaMa Core ML `Dadm-n/lama-dilated-coreml` (Apache 2.0), Cardboard SDK (Apache 2.0), MetalSplatter (MIT), Brush e msplat (Apache), SuperSplat (MIT).
+- Ok per la vendita: Moebius (hustvl/Moebius, codice e pesi Apache 2.0, uso commerciale dichiarato), Moebius-MLX (Apache 2.0 / MIT, con mlx-swift MIT e swift-transformers Apache 2.0), VAE di SDXL (stabilityai/sdxl-vae, MIT, tramite PixelHacker Apache 2.0), Depth Anything V2 Small (Apache 2.0), LaMa Core ML `Dadm-n/lama-dilated-coreml` (Apache 2.0), Cardboard SDK (Apache 2.0), MetalSplatter (MIT), Brush e msplat (Apache), SuperSplat (MIT).
+- **Da verificare per la vendita**: la variante Moebius `ft_places2` è rifinita su Places2, dataset solo per ricerca/non commerciale → per la versione in vendita usare `pretrained` (o chiarire). Pesi MLX q4 di iky1e (Apache 2.0), scaricati dall'app, non nell'IPA.
 - **Non usare**: SHARP (licenza apple-amlr, solo ricerca: va tolto dalla versione in vendita), Depth Pro / Depth Pro 2, codice Inria 3DGS, pesi Lyra 2.0 (solo ricerca), LichtFeld (GPL-3.0).
 - Fuori gioco: World API di Marble (chiude l'8 gennaio 2027).
 - Crediti in `NOTICE.md`.
@@ -75,7 +76,14 @@ Con l'occhio destro "dritto", il sinistro vede zone buie a sinistra.
   - fino a 2 strati (`maxLayers`); tetto nascosti 60% dei visibili, poi passo 2×2;
   - stato: "Strati: N, nascosti: X splat (a + b), LaMa: K ritagli, Y s" + tempi delle fasi; interruttore "Evidenzia riempimento" (magenta, resta nella scena salvata).
 - Prova numpy `tools/fill_behind_test.py` (parete inclinata 3 m, scatola 1 m, cilindro 2 m), maxTravel 0,5: pixel vuoti 0,05% (v12: 8,6%); errore parete dietro la scatola 2,7% sullo strato più profondo. Limite: lo strato 1 prolunga dietro l'oggetto la superficie del bordo più vicino (es. il cilindro), la parete giusta arriva con lo strato 2. A 1 m l'errore sale al 5,6%.
-- **Da provare sul telefono**: Interno, "Quanto ti muovi" 50 cm, "Evidenzia riempimento" attivo; foto di una persona o di un oggetto vicino; nel visore spostarsi di lato di 30–50 cm. Chiedere il messaggio di stato (strati, ritagli LaMa, tempi) e se restano buchi neri o aloni.
+- **v14 (da provare)**: Moebius (diffusione, 0,22 B, MLX sulla GPU) al posto di LaMa sui ritagli più grandi, per confrontare i due metodi sulla stessa foto.
+  - Impostazioni: "Riempimento" LaMa/Moebius (predefinito Moebius), "Ritagli Moebius" 1/2/4/8 (predefinito 4, i più grandi; gli altri a LaMa; ritagli vicini accorpati entro il 5% del lato), "Profondità del riempimento" liscia (v13)/stimata (predefinito stimata), sezione "Modello Moebius" con variante `ft_places2` (q4-ff-spatial-vae, 322 MB) o `pretrained` (q4, 590 MB), download con ripresa in Application Support/Moebius.
+  - Moebius: 8 passi, guidance 2, seme 0, pasteBack, guida in serie (`MOEBIUS_MLX_SERIAL_CFG=1`, picco ~2 GB). Prima di Moebius si liberano Depth Anything e LaMa; Moebius si libera alla fine della foto. Se la memoria libera (`os_proc_available_memory`) è sotto 2,6 GB (pretrained 3,2 GB) o un ritaglio fallisce, quel ritaglio va a LaMa e il motivo è nello stato.
+  - Profondità stimata: Depth Anything sull'immagine composta; per zona scala e offset in disparità (minimi quadrati, 3 giri con scarto a 2,5 × MAD) sullo sfondo noto attorno (2% del lato); se lo sfondo attorno ha poca escursione (p90−p10 < 25%) scala globale e solo offset; < 40 punti o residuo > 8% → push-pull; ≥ 1,08 × primo piano; bordo = push-pull, sfumatura su 5 px.
+  - Prova numpy `tools/fill_depth_align_test.py` (scena della v13 + oggetto nascosto a 2,2 m dietro la scatola): errore sull'oggetto 4,3% (liscia 21,6%), mediano 1,4%, gradino sul bordo 0,14% → OK. Con maxTravel 0,25 l'errore medio sale al 6,1% (zona più stretta). Moebius in Python non eseguito: formato d'ingresso preso dal README e dal sorgente di Moebius-MLX.
+  - Stato: "Riempimento: Moebius K ritagli (+ LaMa J), passi N, Y s (Moebius a/b s a ritaglio, caricamento c s, memoria di picco M MB); profondità: stimata in X zone su Z, t s" + note.
+- **Da provare sul telefono (v14)**: scaricare il modello; Interno, "Quanto ti muovi" 50 cm; stessa foto (persona o oggetto vicino davanti a uno sfondo con oggetti) con LaMa e con Moebius, profondità liscia e stimata; nel visore spostarsi di lato di 30–50 cm. Chiedere il messaggio di stato (tempi, memoria, note) e quale combinazione è migliore; se l'app si chiude con Moebius, provare "Ritagli Moebius" 1.
+- **Da provare sul telefono (v13)**: Interno, "Quanto ti muovi" 50 cm, "Evidenzia riempimento" attivo; foto di una persona o di un oggetto vicino; nel visore spostarsi di lato di 30–50 cm. Chiedere il messaggio di stato (strati, ritagli LaMa, tempi) e se restano buchi neri o aloni.
 - Ancora fuori: buchi ai bordi dell'inquadratura ("Espandi il mondo").
 
 ### 4. Import PLY di Scaniverse: "Header start missing"

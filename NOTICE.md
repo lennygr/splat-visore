@@ -22,6 +22,24 @@ Resolution-robust Large Mask Inpainting with Fourier Convolutions (Suvorov et al
 Apache License 2.0. Conversione Core ML Dadm-n/lama-dilated-coreml (palettizzata a 6 bit),
 scaricata durante la build in `SplatVisore/Models/LaMa.mlpackage`, senza modifiche.
 
+## Moebius — non incluso, scaricato dall'app
+"Moebius" (hustvl/Moebius, ECCV 2026), inpainting a diffusione da 0,22 B parametri,
+Apache License 2.0. Pesi convertiti in MLX da iky1e su Hugging Face, scaricati dall'app
+(commit fissati in `MoebiusInpainter.swift`), senza modifiche:
+- `iky1e/moebius-ft-places2-mlx-q4-ff-spatial-vae` (variante `ft_places2`, ~322 MB);
+- `iky1e/moebius-pretrained-mlx-q4` (variante `pretrained`, ~590 MB).
+Attenzione: `ft_places2` è rifinito su Places2, dataset concesso solo per ricerca e usi non
+commerciali; per la versione in vendita va verificato o va usata la variante `pretrained`.
+Il VAE è quello di Stable Diffusion XL (stabilityai/sdxl-vae, licenza MIT), distribuito con
+PixelHacker (hustvl/PixelHacker, Apache 2.0) e incluso nei pacchetti MLX.
+Il README di Moebius dichiara codice e pesi Apache 2.0 con uso commerciale consentito.
+
+## Moebius-MLX — incluso (libreria)
+Copyright Kyle Howells — doppia licenza Apache 2.0 / MIT (kylehowells/Moebius-MLX).
+Dipendenze: mlx-swift (Apple, MIT), swift-transformers e swift-huggingface (Hugging Face,
+Apache 2.0) e loro dipendenze (swift-crypto, swift-nio, swift-collections ecc., Apache 2.0;
+yyjson, MIT; EventSource, MIT).
+
 ## Riempimento dietro gli oggetti — solo l'idea
 Lo schema a strati di `DepthSplats.fillLayer` segue l'idea dell'articolo "3D Photography using
 Context-aware Layered Depth Inpainting" (Shih et al., CVPR 2020), reimplementata da zero.
