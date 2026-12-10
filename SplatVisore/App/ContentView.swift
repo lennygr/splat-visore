@@ -5,6 +5,7 @@ import UniformTypeIdentifiers
 struct ContentView: View {
     @StateObject private var model = AppModel()
     @StateObject private var downloader = ModelDownloader()
+    @StateObject private var moebiusDownloader = MoebiusDownloader()
     @State private var pickerItem: PhotosPickerItem?
     @State private var showImporter = false
     @State private var showCapture = false
@@ -21,6 +22,10 @@ struct ContentView: View {
     @AppStorage("depthScene") private var depthScene: DepthSplats.Scene = .mixed
     @AppStorage("maxTravel") private var maxTravel: Double = 0.5
     @AppStorage("highlightFill") private var highlightFill: Bool = false
+    @AppStorage("fillMethod") private var fillMethod: FillMethod = .moebius
+    @AppStorage("moebiusVariant") private var moebiusVariant: MoebiusVariant = .ftPlaces2
+    @AppStorage("moebiusCrops") private var moebiusCrops: Int = 4
+    @AppStorage("fillDepthMode") private var fillDepthMode: FillDepthMode = .estimated
 
     var body: some View {
         NavigationStack {
@@ -50,6 +55,36 @@ struct ContentView: View {
                     }
                 }
 
+                Section("Modello Moebius") {
+                    Picker("Variante", selection: $moebiusVariant) {
+                        ForEach(MoebiusVariant.allCases) { variant in
+                            Text(variant.label).tag(variant)
+                        }
+                    }
+                    .disabled(model.isWorking || moebiusDownloader.downloading != nil)
+                    if moebiusDownloader.installed.contains(moebiusVariant) {
+                        Label("Modello pronto", systemImage: "checkmark.circle")
+                    } else if moebiusDownloader.downloading == moebiusVariant {
+                        ProgressView(value: moebiusDownloader.progress) {
+                            Text("Scarico Moebius…")
+                        } currentValueLabel: {
+                            Text("\(Int(moebiusDownloader.progress * 100))% di \(moebiusVariant.sizeLabel)")
+                        }
+                    } else {
+                        Button {
+                            moebiusDownloader.start(moebiusVariant)
+                        } label: {
+                            Label("Scarica Moebius (\(moebiusVariant.sizeLabel))", systemImage: "arrow.down.circle")
+                        }
+                        .disabled(moebiusDownloader.downloading != nil)
+                    }
+                    if let error = moebiusDownloader.error {
+                        Text(error).font(.callout).foregroundStyle(.red)
+                    }
+                    Text("AI generativa per ridipingere ciò che sta dietro gli oggetti (foto singola). ft_places2 è addestrata anche su Places2 (dataset solo per ricerca); pretrained è il modello base. Se il download si interrompe, premi di nuovo Scarica: riprende.")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+
                 Section {
                     Picker("Ricostruzione", selection: $method) {
                         ForEach(ReconMethod.allCases) { choice in
@@ -68,6 +103,26 @@ struct ContentView: View {
                             Text("25 cm").tag(0.25)
                             Text("50 cm").tag(0.5)
                             Text("1 m").tag(1.0)
+                        }
+                        .disabled(model.isWorking)
+                        Picker("Riempimento", selection: $fillMethod) {
+                            ForEach(FillMethod.allCases) { choice in
+                                Text(choice.label).tag(choice)
+                            }
+                        }
+                        .disabled(model.isWorking)
+                        if fillMethod == .moebius {
+                            Picker("Ritagli Moebius", selection: $moebiusCrops) {
+                                Text("1").tag(1)
+                                Text("2").tag(2)
+                                Text("4").tag(4)
+                                Text("8").tag(8)
+                            }
+                            .disabled(model.isWorking)
+                        }
+                        Picker("Profondità del riempimento", selection: $fillDepthMode) {
+                            Text("Liscia (v13)").tag(FillDepthMode.smooth)
+                            Text("Stimata").tag(FillDepthMode.estimated)
                         }
                         .disabled(model.isWorking)
                     }
@@ -184,7 +239,13 @@ struct ContentView: View {
             Task {
                 switch method {
                 case .depth:
-                    await model.processDepth(item, scene: depthScene, maxTravel: maxTravel, highlightFill: highlightFill)
+                    var fill = FillModels.Settings()
+                    fill.method = fillMethod
+                    fill.variant = moebiusVariant
+                    fill.moebiusCrops = moebiusCrops
+                    fill.depthMode = fillDepthMode
+                    await model.processDepth(item, scene: depthScene, maxTravel: maxTravel,
+                                             highlightFill: highlightFill, fillSettings: fill)
                 case .sharp:
                     await model.process(item, keepFraction: keepFraction, compute: compute)
                 }

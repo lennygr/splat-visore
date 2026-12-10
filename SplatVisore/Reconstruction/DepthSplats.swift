@@ -56,7 +56,10 @@ enum DepthSplats {
     struct Timings {
         var rings: Double = 0
         var depth: Double = 0
+        /// Colori del riempimento (LaMa e/o Moebius).
         var lama: Double = 0
+        /// Profondità stimata: Depth Anything sull'immagine composta + allineamento.
+        var estimate: Double = 0
         var splats: Double = 0
     }
 
@@ -69,9 +72,9 @@ enum DepthSplats {
         let buffer: MetalBuffer<EncodedSplatPoint>
         /// Splat di ogni strato nascosto (dietro i bordi degli oggetti), dal più vicino.
         let layerSplats: [Int]
-        /// Ritagli passati a LaMa (tutti gli strati).
+        /// Ritagli ridipinti (tutti gli strati, LaMa + Moebius).
         let lamaCrops: Int
-        /// true se i colori dello sfondo sono stati ridipinti da LaMa.
+        /// true se i colori dello sfondo sono stati ridipinti da un modello.
         let inpainted: Bool
         /// Passo degli strati nascosti (2 = un pixel su quattro, per il tetto di splat).
         let hiddenStep: Int
@@ -91,13 +94,14 @@ enum DepthSplats {
     }
 
     /// - metric: allineamento in metri dalla coppia stereo (se nil, si usa `settings.scene`).
-    /// - inpainter: LaMa per i colori dietro gli oggetti (se nil, si allunga il colore dello sfondo).
+    /// - fill: modelli per i colori (e la profondità stimata) dietro gli oggetti
+    ///   (se nil, si allunga il colore dello sfondo e la profondità è liscia).
     static func makeSplatBuffer(image: CGImage,
                                 focalLengthPixels: Double,
                                 depth: DepthMap,
                                 settings: Settings,
                                 metric: StereoDepth.Fit? = nil,
-                                inpainter: Inpainter? = nil,
+                                fill: FillModels? = nil,
                                 device: MTLDevice) throws -> Output {
         let scale = min(1, Double(settings.longSide) / Double(max(image.width, image.height)))
         let gw = max(2, Int((Double(image.width) * scale).rounded()))
@@ -119,7 +123,7 @@ enum DepthSplats {
         for _ in 0..<max(0, settings.maxLayers) {
             guard let layer = fillLayer(rgba: compositeColors, z: compositeDepth, allowed: allowed,
                                         width: gw, height: gh, focal: focal, maxTravel: settings.maxTravel,
-                                        inpainter: inpainter, timings: &timings) else { break }
+                                        fill: fill, timings: &timings) else { break }
             layers.append(layer)
             for i in 0..<(gw * gh) where layer.mask[i] {
                 compositeDepth[i] = layer.depth[i]
@@ -129,6 +133,7 @@ enum DepthSplats {
             }
             allowed = layer.mask
         }
+        fill?.finish()
         let splatStart = Date()
 
         // Tetto: gli splat nascosti non superano il 60% dei visibili; altrimenti passo 2×2, raggio doppio.
@@ -210,11 +215,12 @@ enum DepthSplats {
     /// Depth Inpainting", Shih et al. 2020, solo l'idea, reimplementata):
     /// 1. zona nascosta lungo ogni bordo di profondità, larga quanto si scopre spostandosi di `maxTravel`;
     /// 2. profondità dello sfondo interpolata dal contesto vicino;
-    /// 3. colori da LaMa a risoluzione piena (o colore allungato se LaMa manca).
+    /// 3. colori da LaMa/Moebius a risoluzione piena (o colore allungato se mancano);
+    /// 4. con la profondità "stimata": Depth Anything sull'immagine composta, allineato allo sfondo.
     /// `allowed`: dove può stare la zona (tutto per il primo strato, la zona precedente per gli altri).
-    /// Stessa logica di tools/fill_behind_test.py.
+    /// Stessa logica di tools/fill_behind_test.py e tools/fill_depth_align_test.py.
     static func fillLayer(rgba: [UInt8], z: [Float], allowed: [Bool], width w: Int, height h: Int,
-                          focal: Float, maxTravel: Float, inpainter: Inpainter?,
+                          focal: Float, maxTravel: Float, fill: FillModels?,
                           timings: inout Timings) -> Layer? {
         var start = Date()
         let ring = occludedRing(z: z, allowed: allowed, width: w, height: h, focal: focal, maxTravel: maxTravel)
@@ -222,7 +228,7 @@ enum DepthSplats {
         guard ring.count > 0 else { return nil }
 
         start = Date()
-        let depth = backgroundDepth(z: z, mask: ring.mask, far: ring.far,
+        var depth = backgroundDepth(z: z, mask: ring.mask, far: ring.far,
                                     sources: ring.sources, sourceFar: ring.sourceFar, width: w, height: h)
         timings.depth += Date().timeIntervalSince(start)
 
@@ -230,7 +236,7 @@ enum DepthSplats {
         var colors: [UInt8]
         var crops = 0
         var inpainted = false
-        if let inpainter, let result = try? inpainter.inpaint(rgba: rgba, width: w, height: h, mask: ring.mask) {
+        if let fill, let result = try? fill.inpaint(rgba: rgba, width: w, height: h, mask: ring.mask, seed: ring.seed) {
             colors = result.colors
             crops = result.crops
             inpainted = true
@@ -245,6 +251,17 @@ enum DepthSplats {
             }
         }
         timings.lama += Date().timeIntervalSince(start)
+
+        if let fill, fill.settings.depthMode == .estimated {
+            start = Date()
+            if let estimate = fill.estimateDisparity(rgba: colors, width: w, height: h) {
+                let aligned = alignedFillDepth(z: z, mask: ring.mask, far: ring.far, smooth: depth,
+                                               estimate: estimate, width: w, height: h)
+                depth = aligned.depth
+                fill.countZones(estimated: aligned.estimated, total: aligned.zones)
+            }
+            timings.estimate += Date().timeIntervalSince(start)
+        }
         return Layer(mask: ring.mask, depth: depth, colors: colors, count: ring.count,
                      crops: crops, inpainted: inpainted)
     }
@@ -497,6 +514,184 @@ enum DepthSplats {
             }
         }
         return z
+    }
+
+    /// Profondità "stimata" della zona riempita (tools/fill_depth_align_test.py):
+    /// per ogni zona (componente 4-connessa della maschera) scala e offset in disparità tra la stima di
+    /// Depth Anything sull'immagine composta e lo sfondo noto attorno alla zona (entro il 2% del lato,
+    /// non più vicino di 0,9 × il lato lontano), minimi quadrati con scarto dei punti anomali.
+    /// Se lo sfondo attorno ha poca escursione (p90−p10 < 25% della mediana) la scala è quella globale
+    /// (tutta l'immagine fuori dalla maschera) e si stima solo l'offset. Con pochi punti (< 40) o
+    /// residuo mediano > 8% la zona resta liscia (push-pull). Vincolo ≥ 1,08 × primo piano; sul bordo
+    /// della zona si parte dal push-pull e si passa alla stima in 5 pixel.
+    static func alignedFillDepth(z: [Float], mask: [Bool], far: [Float], smooth: [Float], estimate: [Float],
+                                 width w: Int, height h: Int) -> (depth: [Float], estimated: Int, zones: Int) {
+        let blend = 5
+        let minPoints = 40
+        let maxResidual: Float = 0.08
+        let spread: Float = 0.25
+        let n = w * h
+
+        // Zone: componenti 4-connesse.
+        var label = [Int32](repeating: -1, count: n)
+        var zones = 0
+        var stack: [Int] = []
+        for start in 0..<n where mask[start] && label[start] < 0 {
+            label[start] = Int32(zones)
+            stack.append(start)
+            while let p = stack.popLast() {
+                let x = p % w, y = p / w
+                for (q, ok) in [(p - 1, x > 0), (p + 1, x < w - 1), (p - w, y > 0), (p + w, y < h - 1)] where ok {
+                    if mask[q] && label[q] < 0 { label[q] = Int32(zones); stack.append(q) }
+                }
+            }
+            zones += 1
+        }
+        guard zones > 0 else { return (smooth, 0, 0) }
+
+        // Distanza dentro la zona dal pixel fuori più vicino (1 = sul bordo), fino a blend + 2.
+        var inside = [Int32](repeating: 0, count: n)
+        var queue: [Int] = []
+        for p in 0..<n where mask[p] {
+            let x = p % w, y = p / w
+            let border = (x > 0 && !mask[p - 1]) || (x < w - 1 && !mask[p + 1])
+                || (y > 0 && !mask[p - w]) || (y < h - 1 && !mask[p + w])
+            if border { inside[p] = 1; queue.append(p) }
+        }
+        var head = 0
+        while head < queue.count {
+            let p = queue[head]
+            head += 1
+            guard inside[p] < Int32(blend + 2) else { continue }
+            let x = p % w, y = p / w
+            for (q, ok) in [(p - 1, x > 0), (p + 1, x < w - 1), (p - w, y > 0), (p + w, y < h - 1)] where ok {
+                if mask[q] && inside[q] == 0 { inside[q] = inside[p] + 1; queue.append(q) }
+            }
+        }
+
+        // Fascia di sfondo attorno a ogni zona: BFS verso l'esterno, ogni pixel alla zona più vicina.
+        let reach = max(8, Int(0.02 * Float(max(w, h))))
+        var bandZone = [Int32](repeating: -1, count: n)
+        var bandDistance = [Int32](repeating: 0, count: n)
+        queue.removeAll(keepingCapacity: true)
+        for p in 0..<n where mask[p] && inside[p] == 1 { queue.append(p) }
+        head = 0
+        while head < queue.count {
+            let p = queue[head]
+            head += 1
+            let zone = mask[p] ? label[p] : bandZone[p]
+            guard bandDistance[p] < Int32(reach) else { continue }
+            let x = p % w, y = p / w
+            for (q, ok) in [(p - 1, x > 0), (p + 1, x < w - 1), (p - w, y > 0), (p + w, y < h - 1)] where ok {
+                guard !mask[q], bandZone[q] < 0 else { continue }
+                bandZone[q] = zone
+                bandDistance[q] = bandDistance[p] + 1
+                queue.append(q)
+            }
+        }
+
+        // Scala globale: tutta l'immagine fuori dalla maschera (al massimo ~200 mila punti).
+        let every = max(1, n / 200_000)
+        var gx: [Float] = []
+        var gy: [Float] = []
+        var k = 0
+        while k < n {
+            if !mask[k], z[k] > 0, estimate[k].isFinite { gx.append(estimate[k]); gy.append(1 / z[k]) }
+            k += every
+        }
+        let global = robustAffine(x: gx, y: gy, fixedScale: nil)
+
+        var zoneMin = [Float](repeating: .greatestFiniteMagnitude, count: zones)
+        for p in 0..<n where mask[p] { zoneMin[Int(label[p])] = min(zoneMin[Int(label[p])], far[p]) }
+        var xs = [[Float]](repeating: [], count: zones)
+        var ys = [[Float]](repeating: [], count: zones)
+        for p in 0..<n where bandZone[p] >= 0 {
+            let zone = Int(bandZone[p])
+            guard z[p] > 0, z[p] >= 0.9 * zoneMin[zone], estimate[p].isFinite else { continue }
+            xs[zone].append(estimate[p])
+            ys[zone].append(1 / z[p])
+        }
+
+        var fit = [(s: Float, o: Float)?](repeating: nil, count: zones)
+        for zone in 0..<zones where xs[zone].count >= minPoints {
+            let sorted = ys[zone].sorted()
+            let p10 = sorted[sorted.count / 10], p90 = sorted[sorted.count * 9 / 10]
+            let narrow = (p90 - p10) < spread * sorted[sorted.count / 2]
+            let fixed: Float? = narrow && global.s > 0 ? global.s : nil
+            let r = robustAffine(x: xs[zone], y: ys[zone], fixedScale: fixed)
+            if r.used >= minPoints && r.residual <= maxResidual && r.s > 0 { fit[zone] = (r.s, r.o) }
+        }
+
+        var out = smooth
+        for p in 0..<n where mask[p] {
+            guard let f = fit[Int(label[p])], estimate[p].isFinite else { continue }
+            let disparity = f.s * estimate[p] + f.o
+            guard disparity > 1e-6 else { continue }
+            let est = max(1 / disparity, 1.08 * z[p])
+            let t = min(max(Float(inside[p] - 1) / Float(blend), 0), 1)
+            // Sfumatura in disparità: dal push-pull sul bordo alla stima all'interno.
+            out[p] = max(1 / ((1 - t) / max(smooth[p], 1e-6) + t / est), 1.08 * z[p])
+        }
+        return (out, fit.compactMap { $0 }.count, zones)
+    }
+
+    /// y ≈ s·x + o: minimi quadrati con scarto dei punti anomali (3 giri, residuo < 2,5 × 1,4826 × MAD).
+    /// Con `fixedScale` si stima solo l'offset. `residual`: residuo relativo mediano dei punti tenuti.
+    static func robustAffine(x: [Float], y: [Float], fixedScale: Float?) -> (s: Float, o: Float, used: Int, residual: Float) {
+        guard x.count >= 2 else { return (0, 0, 0, 1) }
+        var keep = [Bool](repeating: true, count: x.count)
+        var s: Double = 1
+        var o: Double = 0
+        for _ in 0..<3 {
+            var count = 0.0, mx = 0.0, my = 0.0
+            for i in x.indices where keep[i] { count += 1; mx += Double(x[i]); my += Double(y[i]) }
+            guard count >= 2 else { break }
+            mx /= count
+            my /= count
+            if let fixedScale {
+                s = Double(fixedScale)
+            } else {
+                var sxy = 0.0, sxx = 0.0
+                for i in x.indices where keep[i] {
+                    let dx = Double(x[i]) - mx
+                    sxx += dx * dx
+                    sxy += dx * (Double(y[i]) - my)
+                }
+                s = sxx > 1e-12 ? sxy / sxx : 0
+            }
+            o = my - s * mx
+            var residuals: [Double] = []
+            residuals.reserveCapacity(x.count)
+            for i in x.indices where keep[i] { residuals.append(abs(s * Double(x[i]) + o - Double(y[i]))) }
+            residuals.sort()
+            let mad = residuals[residuals.count / 2] + 1e-9
+            for i in x.indices { keep[i] = abs(s * Double(x[i]) + o - Double(y[i])) < 2.5 * 1.4826 * mad + 1e-6 }
+        }
+        var relative: [Float] = []
+        for i in x.indices where keep[i] {
+            relative.append(Float(abs(s * Double(x[i]) + o - Double(y[i])) / max(abs(Double(y[i])), 1e-6)))
+        }
+        relative.sort()
+        return (Float(s), Float(o), relative.count, relative.isEmpty ? 1 : relative[relative.count / 2])
+    }
+
+    /// Mappa di Depth Anything campionata (bilineare) sulla griglia, valori grezzi (NaN se non validi).
+    static func sample(_ depth: DepthMap, width: Int, height: Int) -> [Float] {
+        var out = [Float](repeating: .nan, count: width * height)
+        let sx = Float(depth.width) / Float(width)
+        let sy = Float(depth.height) / Float(height)
+        for y in 0..<height {
+            let fy = min(max((Float(y) + 0.5) * sy - 0.5, 0), Float(depth.height - 1))
+            let y0 = Int(fy), y1 = min(y0 + 1, depth.height - 1), ty = fy - Float(y0)
+            for x in 0..<width {
+                let fx = min(max((Float(x) + 0.5) * sx - 0.5, 0), Float(depth.width - 1))
+                let x0 = Int(fx), x1 = min(x0 + 1, depth.width - 1), tx = fx - Float(x0)
+                let a = depth.values[y0 * depth.width + x0], b = depth.values[y0 * depth.width + x1]
+                let c = depth.values[y1 * depth.width + x0], d = depth.values[y1 * depth.width + x1]
+                out[y * width + x] = (a * (1 - tx) + b * tx) * (1 - ty) + (c * (1 - tx) + d * tx) * ty
+            }
+        }
+        return out
     }
 
     /// Dove la profondità salta di più del 10% nel vicinato 3×3, il pixel va sul lato più vicino.

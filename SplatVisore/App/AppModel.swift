@@ -43,8 +43,7 @@ final class AppModel: ObservableObject {
     private var sharp: SharpModel?
     private var sharpCompute: ComputeChoice?
     private var depthModel: DepthModel?
-    private var inpainter: Inpainter?
-    private var inpainterTried = false
+    private var lama: LaMaInpainter?
 
     /// Scatti della cattura ambiente -> profondità (Depth Anything + LiDAR) -> una sola scena -> visore.
     func processCapture(_ frames: [CapturedFrame], maxSplats: Int) async {
@@ -103,7 +102,8 @@ final class AppModel: ObservableObject {
 
     /// Foto -> Depth Anything -> una gaussiana per pixel -> salvataggio -> visore.
     func processDepth(_ item: PhotosPickerItem, scene: DepthSplats.Scene,
-                      maxTravel: Double = 0.5, highlightFill: Bool = false) async {
+                      maxTravel: Double = 0.5, highlightFill: Bool = false,
+                      fillSettings: FillModels.Settings = FillModels.Settings()) async {
         guard let device else { lastError = "Metal non disponibile."; return }
         isWorking = true
         lastError = nil
@@ -129,32 +129,36 @@ final class AppModel: ObservableObject {
                     try DepthModel.load()
                 }.value
             }
-            guard let depthModel else { throw DepthModel.DepthError.missing }
-            // LaMa è facoltativo: se manca o non si carica, lo sfondo usa il colore allungato.
-            if !inpainterTried {
-                inpainterTried = true
-                inpainter = try? await Task.detached(priority: .userInitiated) {
-                    try Inpainter.load()
-                }.value
-            }
-            let inpainter = self.inpainter
+            guard depthModel != nil else { throw DepthModel.DepthError.missing }
+            // LaMa e Moebius sono facoltativi: se mancano o non si caricano, lo sfondo usa il colore
+            // allungato. I modelli passano a FillModels (che libera Depth Anything e LaMa prima di
+            // Moebius) e tornano qui alla fine, se ancora caricati.
+            let fill = FillModels(settings: fillSettings, depth: depthModel, lama: lama)
+            self.depthModel = nil
+            lama = nil
 
             setPhase("2/2 Calcolo la profondità, lo sfondo nascosto e la scena…")
             let start = Date()
             let settings = DepthSplats.Settings(scene: scene, worldScale: ViewerSettings().worldScale,
                                                 maxTravel: Float(maxTravel), highlightFill: highlightFill)
             let (output, stereo) = try await Task.detached(priority: .userInitiated) {
-                let depth = try depthModel.predict(photo.image)
+                // Nessun riferimento a Depth Anything resta qui: FillModels può liberarlo prima di Moebius.
+                let depth: DepthMap = try {
+                    guard let model = fill.useDepth() else { throw DepthModel.DepthError.missing }
+                    return try model.predict(photo.image)
+                }()
                 let stereo = photo.isSpatial ? StereoDepth.fit(photo: photo, disparity: depth) : nil
                 let output = try DepthSplats.makeSplatBuffer(image: photo.image,
                                                              focalLengthPixels: photo.focalLengthPixels,
                                                              depth: depth,
                                                              settings: settings,
                                                              metric: stereo,
-                                                             inpainter: inpainter,
+                                                             fill: fill,
                                                              device: device)
                 return (output, stereo)
             }.value
+            self.depthModel = fill.depth
+            lama = fill.lama
             let buffer = output.buffer
             let seconds = Date().timeIntervalSince(start)
 
@@ -180,19 +184,49 @@ final class AppModel: ObservableObject {
             }
             // Diagnostica del riempimento dietro gli oggetti (l'utente non può fare debug).
             let t = output.timings
-            let lama = output.inpainted
-                ? String(format: "LaMa: %ld ritagli, %.1f s", output.lamaCrops, t.lama)
-                : (inpainter == nil ? "LaMa: assente, colore allungato" : "LaMa: non riuscito, colore allungato")
-            status = String(format: "Fatto in %.1f s: %ld splat (%@). Strati: %ld, nascosti: %ld splat (%@%@), %@. Fasi: bordi %.1f s, profondità %.1f s, splat %.1f s.",
-                            seconds, buffer.count, depthSource, output.layerSplats.count, output.background,
+            status = String(format: "Fatto in %.1f s: %ld splat (%@). %@ Strati: %ld, nascosti: %ld splat (%@%@). Fasi: bordi %.1f s, profondità liscia %.1f s, splat %.1f s.",
+                            seconds, buffer.count, depthSource, Self.fillSummary(fill, output: output),
+                            output.layerSplats.count, output.background,
                             output.layerSplats.map(String.init).joined(separator: " + "),
-                            output.hiddenStep > 1 ? ", passo 2×2" : "", lama,
+                            output.hiddenStep > 1 ? ", passo 2×2" : "",
                             t.rings, t.depth, t.splats)
             activeScene = LoadedScene(name: meta.name, splats: buffer)
         } catch {
             lastError = error.localizedDescription
             status = "Errore durante: \(status)"
         }
+    }
+
+    /// "Riempimento: Moebius K ritagli (+ LaMa J), passi N, Y s; profondità: stimata/liscia" + dettagli.
+    private static func fillSummary(_ fill: FillModels, output: DepthSplats.Output) -> String {
+        let t = output.timings
+        var text: String
+        if output.layerSplats.isEmpty {
+            text = "Riempimento: niente da riempire."
+        } else if !output.inpainted && fill.moebiusUsed + fill.lamaUsed == 0 {
+            text = "Riempimento: nessun modello, colore allungato."
+        } else if fill.moebiusUsed > 0 {
+            text = String(format: "Riempimento: Moebius %ld ritagli (+ LaMa %ld), passi %ld, %.1f s",
+                          fill.moebiusUsed, fill.lamaUsed, fill.settings.steps, t.lama)
+            let each = fill.moebiusCropSeconds.map { String(format: "%.1f", $0) }.joined(separator: " / ")
+            text += String(format: " (Moebius %@ s a ritaglio, caricamento %.1f s, memoria di picco %ld MB)",
+                           each, fill.moebiusLoadSeconds, fill.peakMB)
+        } else {
+            text = String(format: "Riempimento: LaMa %ld ritagli, %.1f s", fill.lamaUsed, t.lama)
+        }
+        if !output.layerSplats.isEmpty {
+            if fill.settings.depthMode == .estimated {
+                text += String(format: "; profondità: stimata in %ld zone su %ld (le altre lisce), %.1f s",
+                               fill.estimatedZones, fill.totalZones, t.estimate)
+            } else {
+                text += "; profondità: liscia"
+            }
+            text += "."
+        }
+        if !fill.notes.isEmpty {
+            text += " Note: " + Array(Set(fill.notes)).sorted().joined(separator: "; ") + "."
+        }
+        return text
     }
 
     /// Fase 1: foto -> SHARP -> splat -> salvataggio -> visore.

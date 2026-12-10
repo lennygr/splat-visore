@@ -3,11 +3,196 @@ import CoreML
 import CoreVideo
 import Foundation
 
+/// Modello che ridipinge un ritaglio alla propria risoluzione (LaMa, Moebius).
+/// Ritagli, maschera allargata e reincollatura sono comuni (estensione qui sotto).
+protocol CropInpainter: AnyObject {
+    var modelWidth: Int { get }
+    var modelHeight: Int { get }
+    /// RGBA 8 bit e maschera (true = da riempire) alla risoluzione del modello
+    /// -> RGB 0–1, pixel per pixel (modelWidth×modelHeight×3).
+    func predict(rgba: [UInt8], mask: [Bool]) throws -> [Float]
+}
+
+extension CropInpainter {
+    /// Riempie la maschera a risoluzione piena: un ritaglio (con contesto) per gruppo di zone,
+    /// ognuno portato alla risoluzione del modello e reincollato solo nei pixel di `mask`.
+    /// `rgba` è un'immagine della griglia (anche già composta da uno strato precedente).
+    /// Al modello va la maschera allargata di 3 pixel, così il bordo colorato dell'oggetto
+    /// non finisce nello sfondo. Restituisce i colori (RGBA, gw×gh) e il numero di ritagli.
+    func inpaint(rgba: [UInt8], width gw: Int, height gh: Int, mask: [Bool]) throws -> (colors: [UInt8], crops: Int) {
+        let modelMask = InpaintCrops.dilate(mask, width: gw, height: gh, steps: 3)
+        let crops = InpaintCrops.plan(mask: modelMask, width: gw, height: gh)
+        var result = rgba
+        for crop in crops {
+            try fill(crop: crop, source: rgba, into: &result, width: gw, height: gh, mask: mask, modelMask: modelMask)
+        }
+        return (result, crops.count)
+    }
+
+    /// Un ritaglio: `source` -> risoluzione del modello (bilineare; cella mascherata se lo è un
+    /// pixel di `modelMask` che copre) -> modello -> reincollato (bilineare) nei pixel di `mask`.
+    func fill(crop: InpaintCrops.Crop, source rgba: [UInt8], into result: inout [UInt8],
+              width gw: Int, height gh: Int, mask: [Bool], modelMask lamaMask: [Bool]) throws {
+        let width = modelWidth
+        let height = modelHeight
+        let cw = crop.x1 - crop.x0
+        let ch = crop.y1 - crop.y0
+        var small = [UInt8](repeating: 255, count: width * height * 4)
+        var smallMask = [Bool](repeating: false, count: width * height)
+        let sx = Float(cw) / Float(width)
+        let sy = Float(ch) / Float(height)
+        for y in 0..<height {
+            let fy = min(max((Float(y) + 0.5) * sy - 0.5, 0), Float(ch - 1))
+            let y0 = Int(fy), y1 = min(y0 + 1, ch - 1), ty = fy - Float(y0)
+            let my0 = Int(Float(y) * sy), my1 = max(my0 + 1, min(ch, Int(Float(y + 1) * sy)))
+            for x in 0..<width {
+                let fx = min(max((Float(x) + 0.5) * sx - 0.5, 0), Float(cw - 1))
+                let x0 = Int(fx), x1 = min(x0 + 1, cw - 1), tx = fx - Float(x0)
+                let a = ((crop.y0 + y0) * gw + crop.x0 + x0) * 4, b = ((crop.y0 + y0) * gw + crop.x0 + x1) * 4
+                let c = ((crop.y0 + y1) * gw + crop.x0 + x0) * 4, d = ((crop.y0 + y1) * gw + crop.x0 + x1) * 4
+                for k in 0..<3 {
+                    let v = (Float(rgba[a + k]) * (1 - tx) + Float(rgba[b + k]) * tx) * (1 - ty)
+                        + (Float(rgba[c + k]) * (1 - tx) + Float(rgba[d + k]) * tx) * ty
+                    small[(y * width + x) * 4 + k] = UInt8(min(max(v, 0), 255))
+                }
+                let mx0 = Int(Float(x) * sx), mx1 = max(mx0 + 1, min(cw, Int(Float(x + 1) * sx)))
+                var masked = false
+                var yy = my0
+                while !masked && yy < my1 {
+                    var xx = mx0
+                    while xx < mx1 {
+                        if lamaMask[(crop.y0 + yy) * gw + crop.x0 + xx] { masked = true; break }
+                        xx += 1
+                    }
+                    yy += 1
+                }
+                smallMask[y * width + x] = masked
+            }
+        }
+        let filled = try predict(rgba: small, mask: smallMask)
+        let ix = Float(width) / Float(cw)
+        let iy = Float(height) / Float(ch)
+        for y in crop.y0..<crop.y1 {
+            let fy = min(max((Float(y - crop.y0) + 0.5) * iy - 0.5, 0), Float(height - 1))
+            let y0 = Int(fy), y1 = min(y0 + 1, height - 1), ty = fy - Float(y0)
+            for x in crop.x0..<crop.x1 where mask[y * gw + x] {
+                let fx = min(max((Float(x - crop.x0) + 0.5) * ix - 0.5, 0), Float(width - 1))
+                let x0 = Int(fx), x1 = min(x0 + 1, width - 1), tx = fx - Float(x0)
+                for k in 0..<3 {
+                    let a = filled[(y0 * width + x0) * 3 + k], b = filled[(y0 * width + x1) * 3 + k]
+                    let c = filled[(y1 * width + x0) * 3 + k], d = filled[(y1 * width + x1) * 3 + k]
+                    let v = (a * (1 - tx) + b * tx) * (1 - ty) + (c * (1 - tx) + d * tx) * ty
+                    result[(y * gw + x) * 4 + k] = UInt8(min(max(v * 255, 0), 255))
+                }
+                result[(y * gw + x) * 4 + 3] = 255
+            }
+        }
+    }
+}
+
+/// Piano dei ritagli (stessa logica di tools/fill_behind_test.py).
+enum InpaintCrops {
+    /// Riquadro di pixel della griglia: x0..<x1, y0..<y1.
+    struct Crop: Equatable {
+        var x0: Int, y0: Int, x1: Int, y1: Int
+        var area: Int { (x1 - x0) * (y1 - y0) }
+        func overlaps(_ o: Crop) -> Bool { x0 < o.x1 && o.x0 < x1 && y0 < o.y1 && o.y0 < y1 }
+        func union(_ o: Crop) -> Crop { Crop(x0: min(x0, o.x0), y0: min(y0, o.y0), x1: max(x1, o.x1), y1: max(y1, o.y1)) }
+        func grown(_ m: Int) -> Crop { Crop(x0: x0 - m, y0: y0 - m, x1: x1 + m, y1: y1 + m) }
+    }
+
+    /// Allarga la maschera di `steps` pixel (vicinato a 4).
+    static func dilate(_ mask: [Bool], width w: Int, height h: Int, steps: Int) -> [Bool] {
+        var current = mask
+        for _ in 0..<steps {
+            var next = current
+            for y in 0..<h {
+                for x in 0..<w where !current[y * w + x] {
+                    let i = y * w + x
+                    if (x > 0 && current[i - 1]) || (x < w - 1 && current[i + 1])
+                        || (y > 0 && current[i - w]) || (y < h - 1 && current[i + w]) {
+                        next[i] = true
+                    }
+                }
+            }
+            current = next
+        }
+        return current
+    }
+
+    /// Riquadro di contesto attorno a una zona: quadrato con margine (50% del lato, almeno 128 px);
+    /// se non entra nell'immagine, riquadro con margine ridotto tagliato ai bordi.
+    static func cropFor(_ b: Crop, width w: Int, height h: Int) -> Crop {
+        let side = max(b.x1 - b.x0, b.y1 - b.y0)
+        let s = side + max(side / 2, 128)
+        if s <= min(w, h) {
+            let cx = (b.x0 + b.x1) / 2, cy = (b.y0 + b.y1) / 2
+            let x0 = min(max(0, cx - s / 2), w - s), y0 = min(max(0, cy - s / 2), h - s)
+            return Crop(x0: x0, y0: y0, x1: x0 + s, y1: y0 + s)
+        }
+        let m = max(side / 4, 64)
+        return Crop(x0: max(0, b.x0 - m), y0: max(0, b.y0 - m), x1: min(w, b.x1 + m), y1: min(h, b.y1 + m))
+    }
+
+    /// Ritagli: uno per componente 8-connessa della maschera, uniti se i riquadri di contesto si
+    /// sovrappongono (o distano meno di `gap` pixel: accorpa i ritagli vicini, per Moebius);
+    /// oltre `maxCrops` il più piccolo viene accorpato a quello che allarga meno.
+    static func plan(mask: [Bool], width w: Int, height h: Int, maxCrops: Int = 16, gap: Int = 0) -> [Crop] {
+        // Componenti connesse -> riquadri che le contengono.
+        var seen = [Bool](repeating: false, count: w * h)
+        var boxes: [Crop] = []
+        var stack: [Int] = []
+        for start in 0..<(w * h) where mask[start] && !seen[start] {
+            seen[start] = true
+            stack.append(start)
+            var box = Crop(x0: start % w, y0: start / w, x1: start % w + 1, y1: start / w + 1)
+            while let p = stack.popLast() {
+                let x = p % w, y = p / w
+                box = box.union(Crop(x0: x, y0: y, x1: x + 1, y1: y + 1))
+                for dy in -1...1 {
+                    for dx in -1...1 {
+                        let nx = x + dx, ny = y + dy
+                        guard nx >= 0, nx < w, ny >= 0, ny < h else { continue }
+                        let q = ny * w + nx
+                        if mask[q] && !seen[q] { seen[q] = true; stack.append(q) }
+                    }
+                }
+            }
+            boxes.append(box)
+        }
+
+        // Inserimento con unione: i riquadri di contesto non si sovrappongono mai.
+        func insert(_ box: Crop, into list: inout [Crop]) {
+            var current = box
+            var merged = true
+            while merged {
+                merged = false
+                let crop = cropFor(current, width: w, height: h)
+                if let i = list.firstIndex(where: { cropFor($0, width: w, height: h).grown(gap).overlaps(crop) }) {
+                    current = current.union(list.remove(at: i))
+                    merged = true
+                }
+            }
+            list.append(current)
+        }
+        var list: [Crop] = []
+        for box in boxes { insert(box, into: &list) }
+        while list.count > maxCrops {
+            let i = list.indices.min(by: { list[$0].area < list[$1].area })!
+            let small = list.remove(at: i)
+            let j = list.indices.min(by: { list[$0].union(small).area - list[$0].area < list[$1].union(small).area - list[$1].area })!
+            let grown = list.remove(at: j).union(small)
+            insert(grown, into: &list)
+        }
+        return list.map { cropFor($0, width: w, height: h) }
+    }
+}
+
 /// LaMa (advimman/lama, Apache 2.0) in Core ML (Dadm-n/lama-dilated-coreml, 512×512, 6 bit):
 /// ridipinge le zone nascoste dietro gli oggetti in primo piano.
 /// Ingressi "image" (RGB 0–1) e "mask" (1 = da riempire); uscita "inpainted_image" (RGB 0–1).
 /// Nomi, tipi e dimensioni vengono letti dal modello; se manca, la ricostruzione va avanti senza.
-final class Inpainter: @unchecked Sendable {
+final class LaMaInpainter: CropInpainter, @unchecked Sendable {
     static let resourceName = "LaMa"
 
     enum InpaintError: LocalizedError {
@@ -56,10 +241,13 @@ final class Inpainter: @unchecked Sendable {
         }
     }
 
-    static func load() throws -> Inpainter {
+    var modelWidth: Int { width }
+    var modelHeight: Int { height }
+
+    static func load() throws -> LaMaInpainter {
         let config = MLModelConfiguration()
         config.computeUnits = .all
-        return try Inpainter(model: MLModel(contentsOf: try compiledURL(), configuration: config))
+        return try LaMaInpainter(model: MLModel(contentsOf: try compiledURL(), configuration: config))
     }
 
     private static func compiledURL() throws -> URL {
@@ -114,180 +302,6 @@ final class Inpainter: @unchecked Sendable {
             }
         }
         return result
-    }
-
-    /// Riquadro di pixel della griglia: x0..<x1, y0..<y1.
-    struct Crop: Equatable {
-        var x0: Int, y0: Int, x1: Int, y1: Int
-        var area: Int { (x1 - x0) * (y1 - y0) }
-        func overlaps(_ o: Crop) -> Bool { x0 < o.x1 && o.x0 < x1 && y0 < o.y1 && o.y0 < y1 }
-        func union(_ o: Crop) -> Crop { Crop(x0: min(x0, o.x0), y0: min(y0, o.y0), x1: max(x1, o.x1), y1: max(y1, o.y1)) }
-    }
-
-    /// Riempie la maschera a risoluzione piena: un ritaglio (con contesto) per gruppo di zone,
-    /// ognuno portato a 512×512, passato a LaMa e reincollato solo nei pixel di `mask`.
-    /// `rgba` è un'immagine della griglia (anche già composta da uno strato precedente).
-    /// A LaMa va la maschera allargata di 3 pixel, così il bordo colorato dell'oggetto
-    /// non finisce nello sfondo. Restituisce i colori (RGBA, gw×gh) e il numero di ritagli.
-    func inpaint(rgba: [UInt8], width gw: Int, height gh: Int, mask: [Bool]) throws -> (colors: [UInt8], crops: Int) {
-        let lamaMask = Self.dilate(mask, width: gw, height: gh, steps: 3)
-        let crops = Self.planCrops(mask: lamaMask, width: gw, height: gh)
-        var result = rgba
-        for crop in crops {
-            let cw = crop.x1 - crop.x0
-            let ch = crop.y1 - crop.y0
-            // Ritaglio -> ingresso del modello (bilineare); cella mascherata se lo è un pixel che copre.
-            var small = [UInt8](repeating: 255, count: width * height * 4)
-            var smallMask = [Bool](repeating: false, count: width * height)
-            let sx = Float(cw) / Float(width)
-            let sy = Float(ch) / Float(height)
-            for y in 0..<height {
-                let fy = min(max((Float(y) + 0.5) * sy - 0.5, 0), Float(ch - 1))
-                let y0 = Int(fy), y1 = min(y0 + 1, ch - 1), ty = fy - Float(y0)
-                let my0 = Int(Float(y) * sy), my1 = max(my0 + 1, min(ch, Int(Float(y + 1) * sy)))
-                for x in 0..<width {
-                    let fx = min(max((Float(x) + 0.5) * sx - 0.5, 0), Float(cw - 1))
-                    let x0 = Int(fx), x1 = min(x0 + 1, cw - 1), tx = fx - Float(x0)
-                    let a = ((crop.y0 + y0) * gw + crop.x0 + x0) * 4, b = ((crop.y0 + y0) * gw + crop.x0 + x1) * 4
-                    let c = ((crop.y0 + y1) * gw + crop.x0 + x0) * 4, d = ((crop.y0 + y1) * gw + crop.x0 + x1) * 4
-                    for k in 0..<3 {
-                        let v = (Float(rgba[a + k]) * (1 - tx) + Float(rgba[b + k]) * tx) * (1 - ty)
-                            + (Float(rgba[c + k]) * (1 - tx) + Float(rgba[d + k]) * tx) * ty
-                        small[(y * width + x) * 4 + k] = UInt8(min(max(v, 0), 255))
-                    }
-                    let mx0 = Int(Float(x) * sx), mx1 = max(mx0 + 1, min(cw, Int(Float(x + 1) * sx)))
-                    var masked = false
-                    var yy = my0
-                    while !masked && yy < my1 {
-                        var xx = mx0
-                        while xx < mx1 {
-                            if lamaMask[(crop.y0 + yy) * gw + crop.x0 + xx] { masked = true; break }
-                            xx += 1
-                        }
-                        yy += 1
-                    }
-                    smallMask[y * width + x] = masked
-                }
-            }
-            let filled = try predict(rgba: small, mask: smallMask)
-            // Reincolla (bilineare) solo i pixel da ricostruire.
-            let ix = Float(width) / Float(cw)
-            let iy = Float(height) / Float(ch)
-            for y in crop.y0..<crop.y1 {
-                let fy = min(max((Float(y - crop.y0) + 0.5) * iy - 0.5, 0), Float(height - 1))
-                let y0 = Int(fy), y1 = min(y0 + 1, height - 1), ty = fy - Float(y0)
-                for x in crop.x0..<crop.x1 where mask[y * gw + x] {
-                    let fx = min(max((Float(x - crop.x0) + 0.5) * ix - 0.5, 0), Float(width - 1))
-                    let x0 = Int(fx), x1 = min(x0 + 1, width - 1), tx = fx - Float(x0)
-                    for k in 0..<3 {
-                        let a = filled[(y0 * width + x0) * 3 + k], b = filled[(y0 * width + x1) * 3 + k]
-                        let c = filled[(y1 * width + x0) * 3 + k], d = filled[(y1 * width + x1) * 3 + k]
-                        let v = (a * (1 - tx) + b * tx) * (1 - ty) + (c * (1 - tx) + d * tx) * ty
-                        result[(y * gw + x) * 4 + k] = UInt8(min(max(v * 255, 0), 255))
-                    }
-                    result[(y * gw + x) * 4 + 3] = 255
-                }
-            }
-        }
-        return (result, crops.count)
-    }
-
-    /// Esegue LaMa su un'immagine RGBA e una maschera già alla risoluzione del modello.
-    private func predict(rgba: [UInt8], mask: [Bool]) throws -> [Float] {
-        let input = try MLDictionaryFeatureProvider(dictionary: [
-            imageName: try imageFeature(rgba),
-            maskName: try maskFeature(mask),
-        ])
-        let output = try model.prediction(from: input)
-        guard let value = output.featureValue(for: outputName) else {
-            throw InpaintError.badModel("manca \"\(outputName)\"")
-        }
-        return try readRGB(value)
-    }
-
-    /// Allarga la maschera di `steps` pixel (vicinato a 4).
-    static func dilate(_ mask: [Bool], width w: Int, height h: Int, steps: Int) -> [Bool] {
-        var current = mask
-        for _ in 0..<steps {
-            var next = current
-            for y in 0..<h {
-                for x in 0..<w where !current[y * w + x] {
-                    let i = y * w + x
-                    if (x > 0 && current[i - 1]) || (x < w - 1 && current[i + 1])
-                        || (y > 0 && current[i - w]) || (y < h - 1 && current[i + w]) {
-                        next[i] = true
-                    }
-                }
-            }
-            current = next
-        }
-        return current
-    }
-
-    /// Riquadro di contesto attorno a una zona: quadrato con margine (50% del lato, almeno 128 px);
-    /// se non entra nell'immagine, riquadro con margine ridotto tagliato ai bordi.
-    static func cropFor(_ b: Crop, width w: Int, height h: Int) -> Crop {
-        let side = max(b.x1 - b.x0, b.y1 - b.y0)
-        let s = side + max(side / 2, 128)
-        if s <= min(w, h) {
-            let cx = (b.x0 + b.x1) / 2, cy = (b.y0 + b.y1) / 2
-            let x0 = min(max(0, cx - s / 2), w - s), y0 = min(max(0, cy - s / 2), h - s)
-            return Crop(x0: x0, y0: y0, x1: x0 + s, y1: y0 + s)
-        }
-        let m = max(side / 4, 64)
-        return Crop(x0: max(0, b.x0 - m), y0: max(0, b.y0 - m), x1: min(w, b.x1 + m), y1: min(h, b.y1 + m))
-    }
-
-    /// Ritagli per LaMa: uno per componente 8-connessa della maschera, uniti se si sovrappongono;
-    /// oltre `maxCrops` il più piccolo viene accorpato a quello che allarga meno.
-    static func planCrops(mask: [Bool], width w: Int, height h: Int, maxCrops: Int = 16) -> [Crop] {
-        // Componenti connesse -> riquadri che le contengono.
-        var seen = [Bool](repeating: false, count: w * h)
-        var boxes: [Crop] = []
-        var stack: [Int] = []
-        for start in 0..<(w * h) where mask[start] && !seen[start] {
-            seen[start] = true
-            stack.append(start)
-            var box = Crop(x0: start % w, y0: start / w, x1: start % w + 1, y1: start / w + 1)
-            while let p = stack.popLast() {
-                let x = p % w, y = p / w
-                box = box.union(Crop(x0: x, y0: y, x1: x + 1, y1: y + 1))
-                for dy in -1...1 {
-                    for dx in -1...1 {
-                        let nx = x + dx, ny = y + dy
-                        guard nx >= 0, nx < w, ny >= 0, ny < h else { continue }
-                        let q = ny * w + nx
-                        if mask[q] && !seen[q] { seen[q] = true; stack.append(q) }
-                    }
-                }
-            }
-            boxes.append(box)
-        }
-
-        // Inserimento con unione: i riquadri di contesto non si sovrappongono mai.
-        func insert(_ box: Crop, into list: inout [Crop]) {
-            var current = box
-            var merged = true
-            while merged {
-                merged = false
-                let crop = cropFor(current, width: w, height: h)
-                if let i = list.firstIndex(where: { cropFor($0, width: w, height: h).overlaps(crop) }) {
-                    current = current.union(list.remove(at: i))
-                    merged = true
-                }
-            }
-            list.append(current)
-        }
-        var list: [Crop] = []
-        for box in boxes { insert(box, into: &list) }
-        while list.count > maxCrops {
-            let i = list.indices.min(by: { list[$0].area < list[$1].area })!
-            let small = list.remove(at: i)
-            let j = list.indices.min(by: { list[$0].union(small).area - list[$0].area < list[$1].union(small).area - list[$1].area })!
-            let grown = list.remove(at: j).union(small)
-            insert(grown, into: &list)
-        }
-        return list.map { cropFor($0, width: w, height: h) }
     }
 
     private func imageFeature(_ rgba: [UInt8]) throws -> MLFeatureValue {
