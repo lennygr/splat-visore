@@ -304,6 +304,19 @@ final class LaMaInpainter: CropInpainter, @unchecked Sendable {
         return result
     }
 
+    /// Esegue LaMa su un'immagine RGBA e una maschera già alla risoluzione del modello.
+    func predict(rgba: [UInt8], mask: [Bool]) throws -> [Float] {
+        let input = try MLDictionaryFeatureProvider(dictionary: [
+            imageName: try imageFeature(rgba),
+            maskName: try maskFeature(mask),
+        ])
+        let output = try model.prediction(from: input)
+        guard let value = output.featureValue(for: outputName) else {
+            throw InpaintError.badModel("manca \"\(outputName)\"")
+        }
+        return try readRGB(value)
+    }
+
     private func imageFeature(_ rgba: [UInt8]) throws -> MLFeatureValue {
         let description = model.modelDescription.inputDescriptionsByName[imageName]!
         if description.type == .image {
