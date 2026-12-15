@@ -419,8 +419,12 @@ final class WorldGenerator: @unchecked Sendable {
         let axis = R * SIMD3<Float>(0, 0, -1)
         let pitch = asin(min(max(axis.y, -1), 1))
         let margin: Float = 42 * .pi / 180
-        let yTop = max(0, Int(((0.5 - min(pitch + margin, .pi / 2) / .pi) * Float(H)).rounded(.down)) - 1)
-        let yBottom = min(H - 1, Int(((0.5 - max(pitch - margin, -.pi / 2) / .pi) * Float(H)).rounded(.up)) + 1)
+        let top: Float = min(pitch + margin, Float.pi / 2)
+        let bottom: Float = max(pitch - margin, -Float.pi / 2)
+        let fTop: Float = (0.5 - top / Float.pi) * Float(H)
+        let fBottom: Float = (0.5 - bottom / Float.pi) * Float(H)
+        let yTop = max(0, Int(fTop.rounded(.down)) - 1)
+        let yBottom = min(H - 1, Int(fBottom.rounded(.up)) + 1)
         let cosMax = cos(margin)
         let Rt = R.transpose
         let half = Float(n) / 2

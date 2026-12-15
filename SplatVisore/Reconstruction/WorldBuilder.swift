@@ -959,8 +959,12 @@ final class WorldBuilder: @unchecked Sendable {
                     guard rc > 0.05 else { continue }
                     let pw = WorldGenerator.panoWidth, ph = WorldGenerator.panoHeight
                     let u = simd_normalize(world)
-                    let px = Int(((0.5 - atan2(-u.x, -u.z) / (2 * .pi)) * Float(pw) - 0.5).rounded())
-                    let py = Int(((0.5 - asin(min(max(u.y, -1), 1)) / .pi) * Float(ph) - 0.5).rounded())
+                    let yawU: Float = atan2(-u.x, -u.z)
+                    let pitchU: Float = asin(min(max(u.y, -1), 1))
+                    let fx: Float = (0.5 - yawU / (2 * Float.pi)) * Float(pw) - 0.5
+                    let fy: Float = (0.5 - pitchU / Float.pi) * Float(ph) - 0.5
+                    let px = Int(fx.rounded())
+                    let py = Int(fy.rounded())
                     let sigma = Self.discRadius * footprint * Float(ph) / .pi / rc
                     let r = min(max(Int(sigma.rounded(.up)), 1), 8)
                     var zmax: Float = 0
