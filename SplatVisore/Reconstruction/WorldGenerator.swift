@@ -753,8 +753,8 @@ final class WorldGenerator: @unchecked Sendable {
         let N = W * H
         if disp.count != N {
             disp = rPhoto.map { $0 > 0 ? 1 / $0 : 0 }
-            dweight = (0..<N).map { frame[$0] && rPhoto[$0] > 0 ? .infinity : 0 }
-            farW = farPhoto.map { $0 ? .infinity : 0 }
+            dweight = (0..<N).map { frame[$0] && rPhoto[$0] > 0 ? Float.infinity : Float(0) }
+            farW = farPhoto.map { $0 ? Float.infinity : Float(0) }
         }
         // Colori ancora ignoti (panorama interrotto): push-pull, solo per Depth Anything.
         var tileColor = color
@@ -932,8 +932,8 @@ final class WorldGenerator: @unchecked Sendable {
         let N = W * H
         if disp.count != N {
             disp = rPhoto.map { $0 > 0 ? 1 / $0 : 0 }
-            dweight = (0..<N).map { frame[$0] && rPhoto[$0] > 0 ? .infinity : 0 }
-            farW = farPhoto.map { $0 ? .infinity : 0 }
+            dweight = (0..<N).map { frame[$0] && rPhoto[$0] > 0 ? Float.infinity : Float(0) }
+            farW = farPhoto.map { $0 ? Float.infinity : Float(0) }
         }
         let left = (0..<N).map { !(dweight[$0] > 0 || farW[$0] > 0) }
         if left.contains(true) {
