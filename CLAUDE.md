@@ -24,7 +24,7 @@ App iOS (Swift, SwiftUI, Metal) per esplorare scene Gaussian splat in un visore 
   ```
 - **Scarica sempre nella cartella Download dell'utente** (`C:\Users\Leonardo Granero\Downloads`), mai in cartelle temporanee.
 - Il repo è pubblico: in alternativa a `gh`, l'IPA si scarica anche da `https://github.com/lennygr/splat-visore/releases/download/latest-build/SplatVisore.ipa` e lo stato della Action si legge dall'API pubblica (i log invece richiedono `gh` autenticato; sul PC `gh` è in `C:\Program Files\GitHub CLI\gh.exe`).
-- Rinomina l'IPA con la versione (ultima consegnata: **v15**, commit fb016cd) e mandalo in chat.
+- Rinomina l'IPA con la versione (ultima consegnata: **v16**, commit 634e322) e mandalo in chat.
 - L'utente installa con Sideloadly e Apple ID gratuito (firma valida 7 giorni).
 - Nessun test locale possibile: verifica che compili guardando il log della Action (`gh run view --log-failed`). Se `gh` non è autenticato: gli errori di compilazione compaiono come annotazioni, leggibili senza login da `https://api.github.com/repos/lennygr/splat-visore/check-runs/<job_id>/annotations` (job id da `.../actions/runs/<run_id>/jobs`). Per la logica numerica usa script Python/numpy di prova.
 
@@ -32,7 +32,7 @@ App iOS (Swift, SwiftUI, Metal) per esplorare scene Gaussian splat in un visore 
 
 | Cartella | Contenuto |
 |---|---|
-| `App/` | `AppModel` (pipeline: foto → profondità → splat; import; cattura), `ContentView` (menu), `VRView` (visore, gesti, pizzico) |
+| `App/` | `AppModel` (pipeline: foto → profondità → splat; import; cattura; v16: `Job` con le fasi vere, `Ambient` con Auto), `ContentView` (v16: TabView Crea/Scene/Impostazioni), `PhotoFlowView`, `ProgressScreen`, `ScenesView`, `SettingsView` (+ Avanzate, Moebius, Come si usa, Licenze), `Theme`, `VRView` (visore, gesti, pizzico) |
 | `Reconstruction/` | `FillModels` (v14: chi riempie cosa, LaMa/Moebius/Depth Anything in memoria, diagnostica), `MoebiusInpainter` (Moebius via MoebiusMLX, varianti, `MoebiusDownloader`), `DepthModel` (Depth Anything V2 Small, ingresso fisso 518×392: le foto verticali vengono ruotate e poi `rotateBack`), `DepthSplats` (mappa di profondità → gaussiane; v15: `guidedDisparity`, `snapEdges` raggio 2, `skinMask`, dischi del pavimento stesi, `PhotoBasis` per Crea mondo; strati nascosti dietro i bordi con `fillLayer`), `WorldGeometry` (`FloorPlane` RANSAC, `WalkZone`, `FogColor`), `WorldBuilder` (Crea mondo, lavoro a passi in Documents/Mondi/lavoro), `StereoDepth` (scala metrica da foto spaziali con flusso ottico Vision), `Inpainter` (protocollo `CropInpainter` con ritagli comuni + `LaMaInpainter` 512×512), `SplatImporter` (PLY/SPZ/.splat), `SharpModel` (SHARP, solo ricerca) |
 | `Capture/` | `CaptureView` (cattura guidata ARKit+LiDAR con 36 pallini), `SceneFusion` (fusione degli scatti in un'unica nuvola di splat, griglia di voxel anti-doppioni) |
 | `Rendering/` | `StereoRenderer` (due occhi, MetalSplatter, amplificazione dei vertici; v15: occhi alla densità nativa al centro della lente, nebbia, taglio degli splat lontani sotto 50 fps), `CardboardLens` (porting del Cardboard SDK: FOV, mesh di distorsione, modello del collo), `Distortion.metal` |
@@ -53,7 +53,39 @@ Convenzioni:
 - Fuori gioco: World API di Marble (chiude l'8 gennaio 2027).
 - Crediti in `NOTICE.md`.
 
-## v15: scena da foto e "Crea mondo" (da provare)
+## v16: nuova interfaccia e visore senza zebra, montagne ferme, mai nero (da provare)
+
+### Schermate (SwiftUI, tema scuro fisso in `Theme.swift`)
+- `ContentView`: TabView **Crea** (plus.circle), **Scene** (square.grid.2x2), **Impostazioni** (gearshape); avanzamento (`ProgressScreen`) e visore a schermo intero.
+- **Crea** (`CreateView`): riquadro "Mondo in sospeso" con Riprendi (tieni premuto: scarta); schede Foto 3D, Mondo dalla foto, Genera mondo (NUOVO, disattivata "In arrivo": v17), Cattura ambiente; "Importa PLY / SPZ".
+- **Foto 3D / Mondo dalla foto** (`PhotoFlowView`): anteprima con "Foto spaziale/normale · L × A", Galleria (PhotosPicker) e Scatta (`CameraPicker`, JPEG dritto con EXIF), Ambiente Auto/Interno/Esterno/Paesaggio (chiave `depthScene`; "mixed" della v15 → Auto), pulsante con stima del tempo. Mondo dalla foto = foto 3D + Crea mondo in un solo avanzamento. Riempimento Moebius scelto ma non scaricato → "Serve il modello Moebius" Scarica/Annulla.
+- **Avanzamento** (`ProgressScreen`, dati in `AppModel.job`): fasi vere (foto: preparo, modello, profondità, ricostruisco dietro gli oggetti, splat e sfondo lontano, salvo; mondo: zona, viste "k di N · fase", salvo; anche cattura e importazione), percentuale e tempo rimasto dalle durate dell'ultima volta (`job.<fase>` in UserDefaults), Modalità notte, Annulla (foto scartata, mondo parziale salvato), poi "Apri nel visore" / "Fatto" + Dettagli (il vecchio messaggio di stato).
+- **Scene** (`ScenesView`): filtri Tutte/Foto 3D/Mondi/Catture/Importate (`SavedScene.kind`, dedotto per le scene vecchie), griglia a 2 colonne con miniatura (`<id>.jpg`: dalla foto, o dal primo fotogramma del visore per catture, importazioni e scene vecchie), foglio azioni: Apri, Crea mondo da questa (solo Foto 3D con `.basis`, altrimenti nota "rifai la foto 3D"), Rinomina, Elimina con conferma.
+- **Impostazioni** (`SettingsView`): Visore e movimento; Modelli AI (Depth Anything e LaMa inclusi, Moebius con variante, Scarica con ripresa, Elimina); Altro: Avanzate (riempimento Automatico/LaMa/Moebius, ritagli, profondità del riempimento, quanto ti muovi, passo del mondo, splat da tenere, dettaglio cattura, import girato; Prove: Evidenzia riempimento, SHARP sperimentale con Calcolo SHARP; Ripristina valori consigliati), Come si usa, Licenze (`NOTICE.md` nel bundle).
+- Chiavi UserDefaults della v15 invariate; nuove: `job.*`. `FillMethod.auto` (predefinito): Moebius se scaricato (FillModels passa a LaMa se la memoria non basta), altrimenti LaMa.
+
+### Visore (stessi nomi in `DepthSplats` e `tools/landscape_test.py`)
+- **Strisce a zebra**: erano i dischi rivolti alla camera visti di sbieco, più `snapEdges`/pelle che sulle pendenze vicino all'orizzonte (salto > 10% per pixel) creavano gradini e buchi. Ora `depthEdges`: salto = passo di disparità > 6% e > 3 × il più piccolo dei passi a due pixel (su un piano la disparità è lineare); `snapEdges` e `skinMask` solo sui salti; `surfaceNormals` da disparità lisciata 7×7 senza attraversare salti; oltre 60° tra normale e raggio il disco va sul piano tangente, allungato 1/cos(θ) (max 4×). Deviazione: sotto i 60° il disco resta rivolto alla camera (tutto tangente costava 0,2 dB in world_test: 29,93 < 30).
+- **Paesaggio e lontano**: `Scene.landscape` 2–2000 m; `farThreshold` 200 m (Esterno 150 m). Cielo (`skyMask`: disparità normalizzata < 0,01 collegata al bordo alto) e oltre soglia → `farLayer`: pixel su un piano a 300 m, celle di 1° fino allo zenit e ±40° oltre i lati a 450 m (push-pull dei colori lontani; sotto l'orizzonte sfumatura verso la nebbia fino a −10°). Chunk con `layerFlags` = lontano: lo shader usa la sola rotazione della vista (niente parallasse), niente nebbia né taglio. "Disegnato per primo": ottenuto con l'ordinamento (300–450 m, dietro allo strato vicino ≤ 200 m); senza buffer di profondità, nessuna scrittura di profondità.
+- **Mai nero**: fondo = colore di nebbia in tutte le scene (catture, importazioni e scene vecchie: calcolato dagli splat all'apertura e salvato).
+- **Nebbia**: a distanza solo sui chunk `generatedLayer` (splat di Crea mondo); fuori zona (fogBoost) su tutto tranne lo strato lontano. **Immagine spenta**: nella v15 la nebbia a distanza dei mondi (Esterno D 40 m) colpiva anche gli splat della foto: in landscape_test nebbia media 38%, contrasto al 79%, PSNR 18,3 dB. Le foto 3D v15 non avevano nebbia a distanza: se il video era una foto 3D (non un mondo) la causa è un'altra (da verificare: foto P3 convertite in sRGB).
+- File delle scene: `[noti][generati][lontani]` con `generatedCount`/`farCount` nel JSON; `WorldBuilder` tiene lo strato lontano fuori dalle viste e non solleva splat davanti al cielo.
+- "Auto" (`DepthSplats.autoScene` sulla mappa di Depth Anything): cielo ≥ 5% e ciò che confina col cielo a disparità normalizzata mediana < 0,05 → Paesaggio; solo cielo → Esterno; altrimenti Interno.
+
+### Prove numpy
+- `tools/landscape_test.py` (pendio 0–150 m, montagne a 2–10 km, cielo; foto 320×240): Auto → Paesaggio, stanza → Interno.
+  - v15 Esterno: PSNR 23,05 dB (7% scartati a pelle), pixel vuoti sul pendio da ±1 m con yaw 30–60° medio 8,6%, peggiore 17,1%; montagne a 48 m: 10,5 px di spostamento camminando 2 m.
+  - v16 Paesaggio: a) vuoti sul pendio medio 0,01%, peggiore 0,04% (< 1%); b) strato lontano 0,000 px, montagne e cielo nello strato lontano 100%, terreno 0,08%; c) 152 mila direzioni, 0 neri, 0 scoperti; d) PSNR 32,16 dB. Esterno: 0,04% / 0 px / 0 / 32,38 dB.
+  - Limite: vuoti misurati rispetto alla superficie ricostruita (non a quella vera: la profondità stimata è distorta).
+- `tools/world_test.py` (ora con la logica v16): PSNR dal punto di scatto 30,28 dB (v15 30,13), buchi chiusi 0,49% → 0,36% (v15 0,52 → 0,34; p90 0,82%), errore di profondità 2,61% (v15 2,64%), generati fuori foto 0 → OK.
+
+### Da provare sul telefono (v16)
+- Stessa foto di montagna con Ambiente Auto (controllare che dica "Auto: Paesaggio") e con Paesaggio: camminare 1–2 m, guardare il pendio di lato (strisce?), il bordo della foto (nero?) e se montagne e cielo restano fermi; colori (ancora spenti?).
+- Un interno con Foto 3D e con Mondo dalla foto.
+- Giro completo dell'interfaccia: filtri, miniature (anche delle scene vecchie dopo averle aperte), rinomina, elimina, Moebius scarica/elimina, Avanzate, Ripristina.
+- Chiedere: Dettagli dell'avanzamento (righe "Griglia…", "Strato lontano…"), fps percepiti con lo strato lontano.
+
+## v15: scena da foto e "Crea mondo"
 
 Obiettivo dell'utente: CAMMINARE nel mondo creato da una foto (spaziale o normale). Dove la foto non dice nulla: NEBBIA, niente invenzioni; Moebius solo per i buchi chiusi dietro gli oggetti. Difetti della v14 (in ordine): strisce stirate guardando di lato, buchi dietro gli oggetti, poca nitidezza. LaMa e Moebius nella v14: nessuna differenza evidente.
 
@@ -83,8 +115,8 @@ Obiettivo dell'utente: CAMMINARE nel mondo creato da una foto (spaziale o normal
 - Chiedere: messaggio di stato della foto (griglia, scarti, pavimento) e di Crea mondo (viste, tempi, memoria, note), fps percepiti, se la nebbia ai bordi va bene, se l'arresto al bordo della zona è naturale.
 
 ## Roadmap
-- v16: panorama (più direzioni da una posizione).
-- v17: più foto / video (VGGT-1B-Commercial da valutare per pose e profondità).
+- v17: "Genera mondo" (l'AI completa a 360° ciò che la foto non mostra; scheda già presente, disattivata).
+- Poi: panorama (più direzioni da una posizione); più foto / video (VGGT-1B-Commercial da valutare per pose e profondità).
 
 ## Problemi aperti (feedback sulla v11)
 
