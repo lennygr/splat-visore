@@ -33,7 +33,7 @@ App iOS (Swift, SwiftUI, Metal) per esplorare scene Gaussian splat in un visore 
 | Cartella | Contenuto |
 |---|---|
 | `App/` | `AppModel` (pipeline: foto → profondità → splat; import; cattura; v16: `Job` con le fasi vere, `Ambient` con Auto), `ContentView` (v16: TabView Crea/Scene/Impostazioni), `PhotoFlowView`, `ProgressScreen`, `ScenesView`, `SettingsView` (+ Avanzate, Moebius, Come si usa, Licenze), `Theme`, `VRView` (visore, gesti, pizzico) |
-| `Reconstruction/` | `FillModels` (v14: chi riempie cosa, LaMa/Moebius/Depth Anything in memoria, diagnostica), `MoebiusInpainter` (Moebius via MoebiusMLX, varianti, `MoebiusDownloader`), `DepthModel` (Depth Anything V2 Small, ingresso fisso 518×392: le foto verticali vengono ruotate e poi `rotateBack`), `DepthSplats` (mappa di profondità → gaussiane; v15: `guidedDisparity`, `snapEdges` raggio 2, `skinMask`, dischi del pavimento stesi, `PhotoBasis` per Crea mondo; strati nascosti dietro i bordi con `fillLayer`), `WorldGeometry` (`FloorPlane` RANSAC, `WalkZone`, `FogColor`), `WorldBuilder` (Crea mondo, lavoro a passi in Documents/Mondi/lavoro), `StereoDepth` (scala metrica da foto spaziali con flusso ottico Vision), `Inpainter` (protocollo `CropInpainter` con ritagli comuni + `LaMaInpainter` 512×512), `SplatImporter` (PLY/SPZ/.splat), `SharpModel` (SHARP, solo ricerca) |
+| `Reconstruction/` | v17: `WorldGenerator` (Genera mondo: panorama a 360°, Documents/Generati/lavoro); `FillModels` (v14: chi riempie cosa, LaMa/Moebius/Depth Anything in memoria, diagnostica), `MoebiusInpainter` (Moebius via MoebiusMLX, varianti, `MoebiusDownloader`), `DepthModel` (Depth Anything V2 Small, ingresso fisso 518×392: le foto verticali vengono ruotate e poi `rotateBack`), `DepthSplats` (mappa di profondità → gaussiane; v15: `guidedDisparity`, `snapEdges` raggio 2, `skinMask`, dischi del pavimento stesi, `PhotoBasis` per Crea mondo; strati nascosti dietro i bordi con `fillLayer`), `WorldGeometry` (`FloorPlane` RANSAC, `WalkZone`, `FogColor`), `WorldBuilder` (Crea mondo, lavoro a passi in Documents/Mondi/lavoro), `StereoDepth` (scala metrica da foto spaziali con flusso ottico Vision), `Inpainter` (protocollo `CropInpainter` con ritagli comuni + `LaMaInpainter` 512×512), `SplatImporter` (PLY/SPZ/.splat), `SharpModel` (SHARP, solo ricerca) |
 | `Capture/` | `CaptureView` (cattura guidata ARKit+LiDAR con 36 pallini), `SceneFusion` (fusione degli scatti in un'unica nuvola di splat, griglia di voxel anti-doppioni) |
 | `Rendering/` | `StereoRenderer` (due occhi, MetalSplatter, amplificazione dei vertici; v15: occhi alla densità nativa al centro della lente, nebbia, taglio degli splat lontani sotto 50 fps), `CardboardLens` (porting del Cardboard SDK: FOV, mesh di distorsione, modello del collo), `Distortion.metal` |
 | `Tracking/` | `HeadTracking` (ARKit 6DoF con ricaduta su CoreMotion, `WalkingTracker`), `PinchDetector` (Vision hand pose) |
@@ -53,11 +53,42 @@ Convenzioni:
 - Fuori gioco: World API di Marble (chiude l'8 gennaio 2027).
 - Crediti in `NOTICE.md`.
 
+## v17: "Genera mondo" (da provare)
+
+Da una foto un mondo a 360°: le parti fuori dalla foto le inventa Moebius (voluto, a differenza di "Mondo dalla foto"). Solo modelli già presenti (Moebius, Depth Anything), nessun cloud. Metodo "prima il panorama, poi il 3D" (idea di PanoDreamer, reimplementata). Stessi nomi e parametri in `Reconstruction/WorldGenerator.swift` e `tools/genworld_test.py`.
+
+### Pipeline
+- 0. Foto 3D come la v16 (salvata anche lei; ora salva anche `<id>.rgba` e `skyInverse` nel `.basis`). FOV dall'EXIF, altrimenti 65°. Livellamento: pavimento (normale su +y, avanti della foto a yaw 0); senza pavimento rollio da `VNDetectHorizonRequest` (−angolo) e beccheggio dal confine del cielo (90° percentile della riga, ±15°); altrimenti 0.
+- 1. Panorama colore 3072×1536; tasselli 512×512, FOV 60°, `tilePlan`: orizzonte −30, +30, … ±150, 180; anello +45° (0, −45, 45, … 180) e zenit; anello −45° e nadir = 29 tasselli (+ passi spezzati). Noto < 40% → prima un tassello a metà strada dal più vicino già fatto (max 3 livelli). Maschera = ignoti allargati di 3 px; Moebius pasteBack, 8 passi, guidance 2, seme = seme del mondo + indice; guadagno e offset per canale sull'anello noto; riproiezione degli ignoti + fascia della maschera (peso 1 − 0,9 r² dal centro × rampa); oltre |yaw| 165° scrivono solo il tassello di chiusura (180°) e i poli (`closeGap` 15°). Salvataggio dopo ogni tassello.
+- 2. Profondità: Depth Anything sugli stessi tasselli (due fasce 512×384), `robustAffine` in disparità planare sui pixel già noti (foto, poi tasselli), fusione sfumata; chiusura: offset sinistra/destra a scala comune raccordati lungo x. Lontano (strato a 360° a 450 m, celle 2×2 px): disparità < max(1/`farThreshold`, cielo della foto) oppure stima "come il lontano già noto nella fascia" (≤ mediana + 3σ). Interno: disparità ≥ 1/6 m (la stanza si chiude). Residui: push-pull con giro in x.
+- 3. Splat: foto 3D livellata a piena risoluzione (con i suoi strati nascosti) + strato lontano della foto senza estensione; il resto del panorama = dischi dal centro (v16: tangenti oltre 60°, altrimenti perpendicolari al raggio), una colonna ogni round(1/cos pitch), `snapEdges` sul raggio (pelli tenute: niente fessure al bordo della foto); tetto 3 M generati (oltre: passo 2). Generati in `generatedLayer`, magenta con "Evidenzia riempimento".
+- 4. Camminata: `WorldBuilder.preparePanorama` (pavimento a −altezza camera su tutta la scena; altezza dal pavimento della foto o dal piano orizzontale più popolato del panorama), "Quanto in giro": Guardarmi attorno (niente camminata, zona 1×1 m), Qualche passo (raggio 1,5 m, passo 0,75; predefinito, max 60 viste), Camminare (zona intera; Interno = stanza, Esterno 10 m, Paesaggio 5 m; max 120 viste); 6 viste ogni 60°; i pixel che guardano lo strato lontano contano come coperti (`farMark`); buchi chiusi → Moebius, aperti → nebbia; sollevamento dietro la superficie del panorama (finestra di raggio sigma).
+- Scena "Generato – data" (`source` "generated", `photoID`, `seed`, `roam`; `fogDistance` nil, zona), panorama `<id>.panorgb` (RGB8) + `<id>.panodepth` (raggio Float32, 0 = lontano) + `<id>.pano.jpg`, miniatura = ritaglio 90°×67° del panorama. Scene: filtro "Generati", azione "Rigenera (altra variante)" (seme nuovo, stessa foto 3D: serve che esista ancora).
+- Avanzamento: "Panorama k/N" (anteprima del panorama che si riempie), "Profondità k/N", "Splat", "Camminata k/N", "Salvataggio". Pausa in background, "Mondo generato in sospeso" → Riprendi. Annulla o memoria insufficiente → mondo parziale (i buchi restano nebbia, niente camminata). Stima: chiamate (31 + camminata stimata 0/30/80) × s/chiamata misurati (`gen.moebiusSeconds`, 10 s la prima volta).
+- Moebius e Depth Anything uno alla volta nel panorama; nella camminata come la v15 (entrambi caricati). Deviazioni: zona minima per "Guardarmi attorno"; tetto viste 60/120.
+
+### Prova numpy `tools/genworld_test.py` (panorama 768×384 e tasselli 128: stessi px/°)
+- Stanza 5×4×2,7 m (pareti a trame diverse, tavolo, armadio alle spalle), foto 60–65°, oracolo: 31 chiamate (29 + 2 spezzati), copertura 100%; cuciture 0,92× grezze / 0,99× rispetto al vero; profondità dei generati errore mediano 2,45%, salto alla chiusura 2,35%; PSNR dal punto di scatto 33,61 dB (foto sola 33,88); 0 direzioni nere; camminata (Qualche passo, 18 viste): buchi chiusi 0,95% → 0,88% su 50 posizioni (p90 2,05%) → OK. Moebius: 41 chiamate, stima 6,8 min a 10 s.
+- Esterno (prato, strada, 11 edifici a 20–60 m, cielo): copertura 100%; cuciture 0,78× / 1,01×; profondità 2,21%, chiusura 1,38%, cielo/lontano trovato 99,7%, vicino scambiato 0,08%; PSNR 31,23 dB (foto 31,30); 0 neri; camminata (54 viste): 0,78% → 0,59% (p90 1,29%) → OK. Moebius: 83 chiamate, stima 13,8 min.
+- Push-pull al posto dell'oracolo: cuciture 0,49× (stanza) e 1,75× (esterno: solo informativo, la soglia vale con l'oracolo), stessi numeri di profondità.
+- `world_test.py` e `landscape_test.py` invariati (30,28 dB, 0,49 → 0,36%; Paesaggio 32,16 dB, vuoti 0,04%, 0 px, 0 neri). `landscape_test.render_layers` ora regge viste senza strato lontano.
+- Limiti: verità a terra sintetica; Moebius vero non eseguibile in Python (oracolo = tassello vero); i buchi chiusi restano sopra l'1% nelle posizioni peggiori (p90).
+
+### Limiti attesi
+- Ripetizioni (Moebius tende a ripetere motivi tra tasselli vicini), cuciture alle spalle (chiusura a 180°) e ai poli; il contenuto inventato può non essere coerente con la foto.
+- Tempi: ~31 chiamate a Moebius per il panorama + fino a ~30 (Qualche passo) o ~80 (Camminare); a 10 s/chiamata 10–20 min.
+- Splat: foto ~3 M + generati fino a 3 M: possibile calo di fps (taglio dei lontani sotto 50 fps).
+
+### Da provare sul telefono (v17)
+- Un interno e un paesaggio con "Genera mondo", "Quanto in giro" su Qualche passo: guardare alle spalle, in alto e in basso, poi fare 1–2 passi.
+- Riportare: tempi (totale e s/chiamata), Dettagli dell'avanzamento (righe "Genera mondo: …" e "Mondo: …"), dove si vedono cuciture o ripetizioni, fps.
+- Provare anche "Rigenera (altra variante)" e la ripresa dopo aver chiuso l'app.
+
 ## v16: nuova interfaccia e visore senza zebra, montagne ferme, mai nero (da provare)
 
 ### Schermate (SwiftUI, tema scuro fisso in `Theme.swift`)
 - `ContentView`: TabView **Crea** (plus.circle), **Scene** (square.grid.2x2), **Impostazioni** (gearshape); avanzamento (`ProgressScreen`) e visore a schermo intero.
-- **Crea** (`CreateView`): riquadro "Mondo in sospeso" con Riprendi (tieni premuto: scarta); schede Foto 3D, Mondo dalla foto, Genera mondo (NUOVO, disattivata "In arrivo": v17), Cattura ambiente; "Importa PLY / SPZ".
+- **Crea** (`CreateView`): riquadro "Mondo in sospeso" con Riprendi (tieni premuto: scarta); schede Foto 3D, Mondo dalla foto, Genera mondo (NUOVO, attiva dalla v17), Cattura ambiente; "Importa PLY / SPZ".
 - **Foto 3D / Mondo dalla foto** (`PhotoFlowView`): anteprima con "Foto spaziale/normale · L × A", Galleria (PhotosPicker) e Scatta (`CameraPicker`, JPEG dritto con EXIF), Ambiente Auto/Interno/Esterno/Paesaggio (chiave `depthScene`; "mixed" della v15 → Auto), pulsante con stima del tempo. Mondo dalla foto = foto 3D + Crea mondo in un solo avanzamento. Riempimento Moebius scelto ma non scaricato → "Serve il modello Moebius" Scarica/Annulla.
 - **Avanzamento** (`ProgressScreen`, dati in `AppModel.job`): fasi vere (foto: preparo, modello, profondità, ricostruisco dietro gli oggetti, splat e sfondo lontano, salvo; mondo: zona, viste "k di N · fase", salvo; anche cattura e importazione), percentuale e tempo rimasto dalle durate dell'ultima volta (`job.<fase>` in UserDefaults), Modalità notte, Annulla (foto scartata, mondo parziale salvato), poi "Apri nel visore" / "Fatto" + Dettagli (il vecchio messaggio di stato).
 - **Scene** (`ScenesView`): filtri Tutte/Foto 3D/Mondi/Catture/Importate (`SavedScene.kind`, dedotto per le scene vecchie), griglia a 2 colonne con miniatura (`<id>.jpg`: dalla foto, o dal primo fotogramma del visore per catture, importazioni e scene vecchie), foglio azioni: Apri, Crea mondo da questa (solo Foto 3D con `.basis`, altrimenti nota "rifai la foto 3D"), Rinomina, Elimina con conferma.
@@ -115,7 +146,7 @@ Obiettivo dell'utente: CAMMINARE nel mondo creato da una foto (spaziale o normal
 - Chiedere: messaggio di stato della foto (griglia, scarti, pavimento) e di Crea mondo (viste, tempi, memoria, note), fps percepiti, se la nebbia ai bordi va bene, se l'arresto al bordo della zona è naturale.
 
 ## Roadmap
-- v17: "Genera mondo" (l'AI completa a 360° ciò che la foto non mostra; scheda già presente, disattivata).
+- v17: "Genera mondo" fatto (da provare).
 - Poi: panorama (più direzioni da una posizione); più foto / video (VGGT-1B-Commercial da valutare per pose e profondità).
 
 ## Problemi aperti (feedback sulla v11)
