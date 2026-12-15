@@ -340,7 +340,7 @@ final class AppModel: ObservableObject {
                                                  ("splats", "Creo gli splat e lo sfondo lontano", 10),
                                                  ("save", "Salvo la foto 3D", 2)]
         if makeWorld {
-            steps += [("plan", "Preparo la zona percorribile", 2), ("views", "Riempio le viste del mondo", 30 * 15),
+            steps += [("plan", "Preparo la zona percorribile", 2), ("views", "Riempio le viste del mondo", 450.0),
                       ("worldSave", "Salvo il mondo", 5)]
         }
         begin(makeWorld ? "Creo il mondo" : "Creo la foto 3D", subtitle: "\(name) · \(ambient.label)",
@@ -523,7 +523,7 @@ final class AppModel: ObservableObject {
         let kind = DepthSplats.Scene(rawValue: scene.sceneKind ?? "") ?? .mixed
         begin("Creo il mondo", subtitle: "\(scene.name) · \(kind.label)",
               preview: SceneStore.thumbnail(scene.id),
-              steps: [("plan", "Preparo la zona percorribile", 2), ("views", "Riempio le viste del mondo", 30 * 15),
+              steps: [("plan", "Preparo la zona percorribile", 2), ("views", "Riempio le viste del mondo", 450.0),
                       ("worldSave", "Salvo il mondo", 5)])
         do {
             try await worldStage(from: scene)
