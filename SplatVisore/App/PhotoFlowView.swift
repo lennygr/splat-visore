@@ -6,11 +6,23 @@ import UniformTypeIdentifiers
 
 /// Flusso "Foto 3D" o "Mondo dalla foto" (stessa schermata, titolo diverso).
 enum PhotoFlowKind: String, Hashable, Identifiable {
-    case photo, world
+    case photo, world, generate
 
     var id: String { rawValue }
-    var title: String { self == .photo ? "Foto 3D" : "Mondo dalla foto" }
-    var action: String { self == .photo ? "Crea foto 3D" : "Crea mondo" }
+    var title: String {
+        switch self {
+        case .photo: return "Foto 3D"
+        case .world: return "Mondo dalla foto"
+        case .generate: return "Genera mondo"
+        }
+    }
+    var action: String {
+        switch self {
+        case .photo: return "Crea foto 3D"
+        case .world: return "Crea mondo"
+        case .generate: return "Genera mondo"
+        }
+    }
 }
 
 struct PhotoFlowView: View {
@@ -21,6 +33,7 @@ struct PhotoFlowView: View {
     @AppStorage("depthScene") private var ambient: Ambient = .auto
     @AppStorage("fillMethod") private var fillMethod: FillMethod = .auto
     @AppStorage("moebiusVariant") private var moebiusVariant: MoebiusVariant = .ftPlaces2
+    @AppStorage("generateRoam") private var roam: WorldGenerator.Roam = .steps
 
     @State private var pickerItem: PhotosPickerItem?
     @State private var photo: SpatialPhoto?
@@ -58,6 +71,23 @@ struct PhotoFlowView: View {
                         Text(ambient.hint)
                             .font(.footnote)
                             .foregroundStyle(Theme.secondary)
+                    }
+                    if kind == .generate {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("Quanto in giro")
+                                .font(.headline)
+                                .foregroundStyle(Theme.text)
+                            Picker("Quanto in giro", selection: $roam) {
+                                ForEach(WorldGenerator.Roam.allCases) { Text($0.label).tag($0) }
+                            }
+                            .pickerStyle(.segmented)
+                            Text(roam.hint)
+                                .font(.footnote)
+                                .foregroundStyle(Theme.secondary)
+                        }
+                        Text("Le parti fuori dalla foto sono inventate dall'AI.")
+                            .font(.footnote.weight(.semibold))
+                            .foregroundStyle(Theme.text)
                     }
                     if let error {
                         Text(error).font(.footnote).foregroundStyle(Theme.destructive)
@@ -105,7 +135,8 @@ struct PhotoFlowView: View {
             Button("Scarica") { moebiusDownloader.start(moebiusVariant) }
             Button("Annulla", role: .cancel) {}
         } message: {
-            Text("Hai scelto Moebius per il riempimento: si scarica una volta sola.")
+            Text(kind == .generate ? "Genera mondo inventa con Moebius ciò che la foto non mostra: si scarica una volta sola."
+                 : "Hai scelto Moebius per il riempimento: si scarica una volta sola.")
         }
     }
 
@@ -147,18 +178,23 @@ struct PhotoFlowView: View {
     private var estimate: String {
         let photoSeconds = model.photoEstimate()
         if kind == .photo { return "Tempo stimato: circa \(durationText(photoSeconds))" }
+        if kind == .generate {
+            let e = model.generateEstimate(roam)
+            return "\(e.calls) chiamate a Moebius: circa \(durationText(e.seconds))"
+        }
         return "Tempo stimato: circa \(durationText(photoSeconds + AppModel.worldEstimate(views: 30)))"
     }
 
     private func start() {
         guard let photo else { return }
-        if fillMethod == .moebius && !moebiusVariant.isInstalled {
+        if (fillMethod == .moebius || kind == .generate) && !moebiusVariant.isInstalled {
             askMoebius = true
             return
         }
         let ambient = ambient
         let makeWorld = kind == .world
-        Task { await model.createFromPhoto(photo, ambient: ambient, makeWorld: makeWorld) }
+        let generate: WorldGenerator.Roam? = kind == .generate ? roam : nil
+        Task { await model.createFromPhoto(photo, ambient: ambient, makeWorld: makeWorld, generate: generate) }
     }
 
     private func load(_ item: PhotosPickerItem) async {

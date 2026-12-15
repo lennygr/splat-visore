@@ -11,13 +11,14 @@ struct ScenesView: View {
     @State private var worldPlan: (scene: SavedScene, views: Int, area: Float)?
 
     enum Filter: String, CaseIterable, Identifiable {
-        case all, photo, world, capture, imported
+        case all, photo, world, generated, capture, imported
         var id: String { rawValue }
         var label: String {
             switch self {
             case .all: return "Tutte"
             case .photo: return "Foto 3D"
             case .world: return "Mondi"
+            case .generated: return "Generati"
             case .capture: return "Catture"
             case .imported: return "Importate"
             }
@@ -27,6 +28,7 @@ struct ScenesView: View {
             case .all: return true
             case .photo: return scene.kind == .photo
             case .world: return scene.kind == .world
+            case .generated: return scene.kind == .generated
             case .capture: return scene.kind == .capture
             case .imported: return scene.kind == .imported
             }
@@ -140,6 +142,19 @@ struct ScenesView: View {
                 .disabled(!scene.canMakeWorld || model.isWorking)
                 if !scene.canMakeWorld {
                     Text("Foto precedente alla v15: rifai la foto 3D per creare il mondo.")
+                        .font(.footnote)
+                        .foregroundStyle(Theme.secondary)
+                }
+            }
+            if scene.kind == .generated {
+                Button("Rigenera (altra variante)") {
+                    selected = nil
+                    Task { await model.regenerate(scene) }
+                }
+                .buttonStyle(OutlineButtonStyle())
+                .disabled(model.isWorking || scene.photoID.map { !SceneStore.canGenerate($0) } ?? true)
+                if scene.photoID.map({ !SceneStore.canGenerate($0) }) ?? true {
+                    Text("Serve la foto 3D di partenza: è stata eliminata.")
                         .font(.footnote)
                         .foregroundStyle(Theme.secondary)
                 }

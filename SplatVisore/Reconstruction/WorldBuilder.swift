@@ -64,8 +64,16 @@ final class WorldBuilder: @unchecked Sendable {
         var notes: [String] = []
         var stoppedEarly = false
         var created = Date()
+        /// v17: camminata di "Genera mondo" sulla scena a 360° (sorgente = la scena generata).
+        var panorama: PanoramaLink? = nil
 
         var levelingQuat: simd_quatf { simd_quatf(vector: leveling) }
+    }
+
+    /// v17: dati della camminata sul mondo generato.
+    struct PanoramaLink: Codable {
+        var roam: String
+        var radius: Float?
     }
 
     enum Phase: String {
@@ -202,6 +210,73 @@ final class WorldBuilder: @unchecked Sendable {
         return false
     }
 
+    /// v17: zona e viste sul mondo generato a 360° (già livellato): pavimento a −cameraHeight su tutta la
+    /// scena (tolleranza 1 cm + 2% della distanza), zona entro `radius` (nil = intera), 6 viste ogni 60°.
+    static func preparePanorama(scene: SavedScene, settings: Settings, cameraHeight: Float, radius: Float?,
+                                roam: String) throws -> State {
+        let points = try SceneStore.loadPoints(scene)
+        let far = min(max(scene.farCount ?? 0, 0), points.count)
+        let s = settings.worldScale
+        var floorPoints: [SIMD3<Float>] = []
+        var obstacles = Set<SIMD2<Int32>>()
+        let obstacleCell: Float = 0.1
+        for k in stride(from: 0, to: points.count - far, by: 2) {
+            let p = points[k].positionVector / s
+            let distance = simd_length(p)
+            if abs(p.y + cameraHeight) < FloorPlane.tolerance(depth: distance) {
+                floorPoints.append(p)
+            } else {
+                let height = p.y + cameraHeight
+                if height > 0.15 && height < cameraHeight + 0.3 {
+                    obstacles.insert(SIMD2(Int32((p.x / obstacleCell).rounded(.down)),
+                                           Int32((p.z / obstacleCell).rounded(.down))))
+                }
+            }
+        }
+        var zone = WalkZone.make(floorPoints: floorPoints, cameraHeight: cameraHeight, forward: SIMD2(0, -1))
+        if let radius {
+            let kept = zone.cells.filter { simd_length((SIMD2<Float>(Float($0.x), Float($0.y)) + 0.5) * zone.cell) <= radius }
+            zone = WalkZone(cells: Set(kept), cameraHeight: cameraHeight, fallback: zone.fallback)
+        }
+        let step = settings.viewStep
+        var lo = SIMD2<Float>(repeating: .greatestFiniteMagnitude)
+        var hi = SIMD2<Float>(repeating: -.greatestFiniteMagnitude)
+        for c in zone.cells {
+            let p = SIMD2<Float>(Float(c.x), Float(c.y)) * zone.cell
+            lo = simd_min(lo, p)
+            hi = simd_max(hi, p + zone.cell)
+        }
+        var spots: [(Float, SIMD2<Float>)] = []
+        if !zone.cells.isEmpty {
+            var gx = (lo.x / step).rounded(.down) * step
+            while gx <= hi.x {
+                var gz = (lo.y / step).rounded(.down) * step
+                while gz <= hi.y {
+                    let distance = simd_length(SIMD2(gx, gz))
+                    if distance >= 0.3, zone.contains(x: gx, z: gz),
+                       !nearObstacle(obstacles, cell: obstacleCell, x: gx, z: gz, radius: 0.35) {
+                        spots.append((distance, SIMD2(gx, gz)))
+                    }
+                    gz += step
+                }
+                gx += step
+            }
+        }
+        spots.sort { $0.0 < $1.0 }
+        var views: [View] = []
+        for (_, p) in spots {
+            for yaw in WorldGenerator.walkYaws {
+                views.append(View(position: SIMD3(p.x, 0, p.y), yaw: yaw * .pi / 180))
+            }
+        }
+        if views.count > settings.maxViews { views = Array(views.prefix(settings.maxViews)) }
+        var state = State(sourceID: scene.id, sourceName: scene.name, settings: settings, views: views, zone: zone,
+                          leveling: simd_quatf(ix: 0, iy: 0, iz: 0, r: 1).vector, fogColor: scene.fogColor ?? [0.8, 0.8, 0.8],
+                          sceneKind: scene.sceneKind ?? "indoor")
+        state.panorama = PanoramaLink(roam: roam, radius: radius)
+        return state
+    }
+
     /// Inizia un nuovo lavoro (sostituisce quello in sospeso).
     static func start(_ state: State) {
         discardPending()
@@ -232,6 +307,11 @@ final class WorldBuilder: @unchecked Sendable {
     /// v16: strato lontano della foto (livellato), salvato in fondo al mondo; non entra nelle viste.
     private var farPoints: [EncodedSplatPoint] = []
     private var voxels = Set<SIMD4<Int32>>()
+    /// v17 (mondo generato): splat generati del panorama, panorama colore e raggio (0 = lontano).
+    private var sceneGenerated: [EncodedSplatPoint] = []
+    private var panoColor: [UInt8] = []
+    private var panoRadius: [Float] = []
+    private var isPanorama: Bool { state.panorama != nil }
 
     private var moebius: MoebiusInpainter?
     private var lama: LaMaInpainter?
@@ -239,17 +319,27 @@ final class WorldBuilder: @unchecked Sendable {
     private var inpainterName = "nessuno"
 
     init(state: State) throws {
-        guard let source = SceneStore.list().first(where: { $0.id == state.sourceID }),
-              let basis = SceneStore.loadBasis(state.sourceID) else { throw WorldError.noBasis }
-        let info = basis.info, z = basis.depth
+        guard let source = SceneStore.list().first(where: { $0.id == state.sourceID }) else { throw WorldError.noBasis }
         self.state = state
         self.source = source
         w = state.settings.viewSize
         f = Float(w) / 2 / tan(state.settings.fovDegrees * .pi / 360)
-        photoW = info.width
-        photoH = info.height
-        photoF = info.focal
-        photoDepth = z
+        if state.panorama != nil {
+            let count = WorldGenerator.panoWidth * WorldGenerator.panoHeight
+            guard let pano = SceneStore.loadPanorama(state.sourceID, count: count) else { throw WorldError.noBasis }
+            panoColor = pano.color
+            panoRadius = pano.radius
+            photoW = 1
+            photoH = 1
+            photoF = 1
+            photoDepth = [0]
+        } else {
+            guard let basis = SceneStore.loadBasis(state.sourceID) else { throw WorldError.noBasis }
+            photoW = basis.info.width
+            photoH = basis.info.height
+            photoF = basis.info.focal
+            photoDepth = basis.depth
+        }
         level = state.levelingQuat
         unlevel = level.inverse
         s = state.settings.worldScale
@@ -267,6 +357,22 @@ final class WorldBuilder: @unchecked Sendable {
                                                opacity: point.opacityValue, covariance: cov))
         }
         points.removeLast(farCount)
+        if isPanorama {
+            // Mondo generato: già livellato; [foto][generati del panorama]; impronta dalla covarianza.
+            let generated = min(max(source.generatedCount ?? 0, 0), points.count)
+            let known = points.count - generated
+            for (k, point) in points.enumerated() {
+                if k < known { basePoints.append(point) } else { sceneGenerated.append(point) }
+                let world = point.positionVector / s
+                guard simd_length(world) > 0.05 else { continue }
+                positions.append(world)
+                colors.append(Self.color(point.sh0, c0))
+                let cov = point.covarianceMatrix
+                let trace = cov[0, 0] + cov[1, 1] + cov[2, 2]
+                footprints.append((max(trace, 0) / 2.09).squareRoot() / (Self.discRadius * s))
+            }
+            points = []
+        }
         basePoints.reserveCapacity(points.count)
         positions.reserveCapacity(points.count)
         colors.reserveCapacity(points.count)
@@ -348,7 +454,8 @@ final class WorldBuilder: @unchecked Sendable {
              pause: @escaping () -> Bool,
              cancel: @escaping () -> Bool) throws -> SavedScene {
         let total = state.views.count
-        guard total > 0 else { throw WorldError.noViews }
+        guard total > 0 || isPanorama else { throw WorldError.noViews }
+        if total == 0 { return try finish() }
         prepareModels()
         var lastSecondsPerView = UserDefaults.standard.double(forKey: "world.secondsPerView")
         if lastSecondsPerView <= 0 { lastSecondsPerView = 15 }
@@ -522,7 +629,25 @@ final class WorldBuilder: @unchecked Sendable {
             }
         }
         var rgba = [UInt8](repeating: 0, count: n * 4)
+        // v17: pixel scoperti che guardano lo strato lontano del panorama (sola rotazione) = coperti.
+        let toWorld = simd_float3x3(toView.inverse)
+        let pw = WorldGenerator.panoWidth, ph = WorldGenerator.panoHeight
         for i in 0..<n {
+            if index[i] < 0 && isPanorama {
+                let d = toWorld * SIMD3<Float>((Float(i % w) + 0.5 - half) / f, -(Float(i / w) + 0.5 - half) / f, -1)
+                let u = simd_normalize(d)
+                let px = (0.5 - atan2(-u.x, -u.z) / (2 * .pi)) * Float(pw) - 0.5
+                let py = (0.5 - asin(min(max(u.y, -1), 1)) / .pi) * Float(ph) - 0.5
+                let p = min(max(Int(py.rounded()), 0), ph - 1) * pw + ((Int(px.rounded()) % pw) + pw) % pw
+                if panoRadius[p] == 0 {
+                    depth[i] = WorldGenerator.farMark
+                    rgba[i * 4] = panoColor[p * 3]
+                    rgba[i * 4 + 1] = panoColor[p * 3 + 1]
+                    rgba[i * 4 + 2] = panoColor[p * 3 + 2]
+                    rgba[i * 4 + 3] = 255
+                    continue
+                }
+            }
             if index[i] >= 0 {
                 let c = colors[Int(index[i])]
                 rgba[i * 4] = c.x
@@ -638,7 +763,7 @@ final class WorldBuilder: @unchecked Sendable {
             let x = p % w, y = p / w
             let pc = SIMD3<Float>((Float(x) + 0.5 - half) / f * z, -(Float(y) + 0.5 - half) / f * z, -z)
             let world = viewToWorld * pc + origin
-            if !insidePhoto(worldToCamera * world) { outside[Int(labels[p])] += 1 }
+            if !isPanorama && !insidePhoto(worldToCamera * world) { outside[Int(labels[p])] += 1 }
         }
         var closed = [Bool](repeating: false, count: count)
         for label in 1..<count where !tiny[label] {
@@ -716,7 +841,7 @@ final class WorldBuilder: @unchecked Sendable {
                 for x in 0..<w {
                     let i = y * w + x
                     let e = est[(y - b0) * w + x]
-                    guard known[i], !modelMask[i], e.isFinite else { continue }
+                    guard known[i], !modelMask[i], e.isFinite, depth[i] < WorldGenerator.farMark else { continue }
                     xs.append(e)
                     ys.append(1 / depth[i])
                 }
@@ -771,7 +896,7 @@ final class WorldBuilder: @unchecked Sendable {
                     let i = y * w + x
                     let owner = ringOwner[i]
                     let e = est[(y - b0) * w + x]
-                    guard owner >= 0, known[i], e.isFinite else { continue }
+                    guard owner >= 0, known[i], e.isFinite, depth[i] < WorldGenerator.farMark else { continue }
                     rx[Int(owner)].append(e)
                     ry[Int(owner)].append(1 / depth[i])
                 }
@@ -826,13 +951,45 @@ final class WorldBuilder: @unchecked Sendable {
                 attempted += 1
                 let zl = zfill[i]
                 let pv = SIMD3<Float>((Float(x) + 0.5 - half) / f * zl, -(Float(y) + 0.5 - half) / f * zl, -zl)
+                let footprint = zl / f
+                if isPanorama {
+                    // v17: dietro la superficie del panorama vista dal centro (finestra di raggio sigma).
+                    var world = viewToWorld * pv + view.position
+                    let rc = simd_length(world)
+                    guard rc > 0.05 else { continue }
+                    let pw = WorldGenerator.panoWidth, ph = WorldGenerator.panoHeight
+                    let u = simd_normalize(world)
+                    let px = Int(((0.5 - atan2(-u.x, -u.z) / (2 * .pi)) * Float(pw) - 0.5).rounded())
+                    let py = Int(((0.5 - asin(min(max(u.y, -1), 1)) / .pi) * Float(ph) - 0.5).rounded())
+                    let sigma = Self.discRadius * footprint * Float(ph) / .pi / rc
+                    let r = min(max(Int(sigma.rounded(.up)), 1), 8)
+                    var zmax: Float = 0
+                    for yy in max(0, py - r)...min(ph - 1, max(0, py + r)) {
+                        for xx in (px - r)...(px + r) {
+                            let zp = panoRadius[yy * pw + ((xx % pw) + pw) % pw]
+                            zmax = max(zmax, zp > 0 ? zp : .greatestFiniteMagnitude)
+                        }
+                    }
+                    guard rc >= 0.95 * zmax else { continue }
+                    world *= max(1, 1.01 * zmax / rc)
+                    guard voxelFree(world, footprint: footprint) else { continue }
+                    insertVoxel(world, footprint: footprint)
+                    let color = state.settings.highlight ? magenta
+                        : SIMD3<Float>(Float(rgba[i * 4]), Float(rgba[i * 4 + 1]), Float(rgba[i * 4 + 2])) / 255
+                    let radius = Self.discRadius * footprint * s
+                    out.append(EncodedSplatPoint(position: world * s, colorSH0: (color - 0.5) / c0, opacity: 0.98,
+                                                 scale: SIMD3(radius, radius, radius * 0.3), rotation: rotation))
+                    positions.append(world)
+                    colors.append(SIMD3(rgba[i * 4], rgba[i * 4 + 1], rgba[i * 4 + 2]))
+                    footprints.append(footprint)
+                    continue
+                }
                 var pc = worldToCamera * (viewToWorld * pv + view.position)
                 var zc = -pc.z
                 guard zc > 0.05 else { continue }
                 let u = photoF * pc.x / zc + Float(photoW) / 2
                 let v = -photoF * pc.y / zc + Float(photoH) / 2
                 guard u >= 0, u < Float(photoW), v >= 0, v < Float(photoH) else { continue }
-                let footprint = zl / f
                 let sigma = Self.discRadius * footprint * photoF / zc
                 let r = min(max(Int(sigma.rounded(.up)), 1), 8)
                 let ui = Int(u), vi = Int(v)
@@ -883,6 +1040,26 @@ final class WorldBuilder: @unchecked Sendable {
     // MARK: - Fine: salvataggio del mondo
 
     private func finish() throws -> SavedScene {
+        if isPanorama {
+            // v17: aggiorna la scena generata: [foto][generati del panorama + camminata][lontani].
+            var meta = source
+            let generated = sceneGenerated + generatedPoints
+            meta = SavedScene(id: source.id, name: source.name, date: source.date,
+                              splatCount: basePoints.count + generated.count + farPoints.count,
+                              isSpatial: source.isSpatial, baselineMeters: source.baselineMeters,
+                              fogColor: source.fogColor, fogDistance: source.fogDistance, isWorld: true,
+                              hasBasis: false, sceneKind: source.sceneKind, farCount: farPoints.count,
+                              generatedCount: generated.count, source: source.source, photoID: source.photoID,
+                              seed: source.seed, roam: source.roam)
+            try basePoints.withUnsafeBufferPointer { base in
+                try (generated + farPoints).withUnsafeBufferPointer { extra in
+                    try SceneStore.save(points: base, extra: extra, meta: meta)
+                }
+            }
+            if !state.zone.cells.isEmpty { try SceneStore.saveZone(state.zone, for: meta.id) }
+            Self.save(state)
+            return meta
+        }
         let formatter = DateFormatter()
         formatter.dateStyle = .short
         formatter.timeStyle = .short

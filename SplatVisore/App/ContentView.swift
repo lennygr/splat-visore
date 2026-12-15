@@ -100,13 +100,16 @@ struct CreateView: View {
                     if let pending = model.worldPending, !model.isWorking {
                         pendingCard(pending)
                     }
+                    if let pending = model.genPending, !model.isWorking {
+                        generatedCard(pending)
+                    }
                     CreateCard(icon: "cube.transparent", title: "Foto 3D",
                                subtitle: "Da una foto o una foto spaziale.") { flow = .photo }
                     CreateCard(icon: "figure.walk", title: "Mondo dalla foto",
                                subtitle: "Cammini dove la foto mostra; il resto è nebbia.") { flow = .world }
                     CreateCard(icon: "globe.europe.africa", title: "Genera mondo",
                                subtitle: "L'AI completa a 360° ciò che la foto non mostra.",
-                               badge: "NUOVO", comingSoon: true) {}
+                               badge: "NUOVO") { flow = .generate }
                     CreateCard(icon: "viewfinder", title: "Cattura ambiente",
                                subtitle: "Più scatti guidati con il LiDAR.") { showCapture = true }
                     Button {
@@ -170,6 +173,37 @@ struct CreateView: View {
         }
         .contextMenu {
             Button("Scarta il mondo in sospeso", role: .destructive) { model.discardWorld() }
+        }
+        .accessibilityElement(children: .combine)
+    }
+
+    /// v17: "Genera mondo" in sospeso (panorama o profondità).
+    private func generatedCard(_ pending: WorldGenerator.State) -> some View {
+        let total = WorldGenerator.tilePlan().count
+        let place = pending.stage == "color" ? "panorama \(min(pending.planNext + 1, total))/\(total)" : "profondità e splat"
+        return Card {
+            HStack(spacing: 12) {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Mondo generato in sospeso")
+                        .font(.headline)
+                        .foregroundStyle(Theme.text)
+                    Text("\(pending.photoName) · \(place)")
+                        .font(.subheadline)
+                        .foregroundStyle(Theme.secondary)
+                }
+                Spacer()
+                Button("Riprendi") {
+                    Task { await model.resumeGenerated() }
+                }
+                .font(.headline)
+                .foregroundStyle(Theme.onAccent)
+                .padding(.horizontal, 16)
+                .frame(minHeight: 44)
+                .background(Theme.accent, in: Capsule())
+            }
+        }
+        .contextMenu {
+            Button("Scarta il mondo in sospeso", role: .destructive) { model.discardGenerated() }
         }
         .accessibilityElement(children: .combine)
     }

@@ -168,6 +168,8 @@ final class AppModel: ObservableObject {
     /// "Crea mondo": avanzamento, lavoro in sospeso, modalità notte.
     @Published var worldProgress: WorldBuilder.Progress?
     @Published var worldPending: WorldBuilder.State? = WorldBuilder.pending()
+    /// v17: "Genera mondo" in sospeso (panorama o profondità).
+    @Published var genPending: WorldGenerator.State? = WorldGenerator.pending()
     @Published var nightMode = false {
         didSet { applyNightMode() }
     }
@@ -254,6 +256,7 @@ final class AppModel: ObservableObject {
         UIApplication.shared.isIdleTimerDisabled = false
         scenes = SceneStore.list()
         worldPending = WorldBuilder.pending()
+        genPending = WorldGenerator.pending()
     }
 
     /// Annulla: la foto 3D viene scartata; "Crea mondo" salva il mondo parziale.
@@ -330,7 +333,8 @@ final class AppModel: ObservableObject {
 
     /// Foto -> profondità -> splat (strato vicino, strati nascosti, strato lontano) -> salvataggio.
     /// Con `makeWorld` prosegue subito con "Crea mondo" nello stesso avanzamento.
-    func createFromPhoto(_ photo: SpatialPhoto, ambient: Ambient, makeWorld: Bool) async {
+    func createFromPhoto(_ photo: SpatialPhoto, ambient: Ambient, makeWorld: Bool,
+                         generate: WorldGenerator.Roam? = nil) async {
         guard let device, !isWorking else { return }
         let preview = UIImage(cgImage: photo.image)
         let name = Self.dateName("Foto 3D")
@@ -339,14 +343,16 @@ final class AppModel: ObservableObject {
                                                  ("layers", "Ricostruisco dietro gli oggetti", 25),
                                                  ("splats", "Creo gli splat e lo sfondo lontano", 10),
                                                  ("save", "Salvo la foto 3D", 2)]
-        if makeWorld {
+        if let generate {
+            steps += Self.generateSteps(generate)
+        } else if makeWorld {
             steps += [("plan", "Preparo la zona percorribile", 2), ("views", "Riempio le viste del mondo", 450.0),
                       ("worldSave", "Salvo il mondo", 5)]
         }
-        begin(makeWorld ? "Creo il mondo" : "Creo la foto 3D", subtitle: "\(name) · \(ambient.label)",
-              preview: preview, steps: steps)
+        begin(generate != nil ? "Genero il mondo" : makeWorld ? "Creo il mondo" : "Creo la foto 3D",
+              subtitle: "\(name) · \(ambient.label)", preview: preview, steps: steps)
 
-        if useSharp && !makeWorld {
+        if useSharp && !makeWorld && generate == nil {
             await sharpPhoto(photo, name: name, device: device)
             return
         }
@@ -380,10 +386,15 @@ final class AppModel: ObservableObject {
             let start = Date()
             let settings = DepthSplats.Settings(scene: scene, worldScale: ViewerSettings().worldScale,
                                                 maxTravel: Float(maxTravel), highlightFill: highlightFill)
+            // v17: Genera mondo senza focale EXIF: 65° di campo orizzontale.
+            var focalPixels = photo.focalLengthPixels
+            if generate != nil && !(focalPixels > 0) {
+                focalPixels = Double(photo.image.width) / 2 / tan(65.0 * .pi / 360)
+            }
             let (output, stereo) = try await Task.detached(priority: .userInitiated) { [weak self] in
                 let stereo = photo.isSpatial ? StereoDepth.fit(photo: photo, disparity: depth) : nil
                 let output = try DepthSplats.makeSplatBuffer(image: photo.image,
-                                                             focalLengthPixels: photo.focalLengthPixels,
+                                                             focalLengthPixels: focalPixels,
                                                              depth: depth, settings: settings, metric: stereo,
                                                              fill: fill, device: device) { phase in
                     if phase == .splats { Task { @MainActor in self?.step("splats") } }
@@ -408,7 +419,11 @@ final class AppModel: ObservableObject {
             SceneStore.saveThumbnail(photo.image, for: meta.id)
             let detail = photoSummary(output: output, fill: fill, stereo: stereo != nil, photo: photo,
                                       scene: scene, ambientText: ambientText, seconds: seconds)
-            if makeWorld {
+            if let generate {
+                status = detail
+                scenes = SceneStore.list()
+                try await generateStage(from: meta, roam: generate, seed: UInt64.random(in: 1...UInt64(UInt32.max)))
+            } else if makeWorld {
                 status = detail
                 scenes = SceneStore.list()
                 try await worldStage(from: meta)
@@ -558,7 +573,7 @@ final class AppModel: ObservableObject {
 
     /// Lavora con l'app aperta e lo schermo acceso; se l'app va in background si mette in pausa
     /// (`worldControl.pause`) e al ritorno riprende da dove era.
-    private func runWorld(_ state: WorldBuilder.State, isNew: Bool) async throws {
+    private func runWorld(_ state: WorldBuilder.State, isNew: Bool, stepID: String = "views", prefix: String = "") async throws {
         // Memoria: niente modelli della foto mentre lavorano Moebius e Depth Anything.
         depthModel = nil
         lama = nil
@@ -566,8 +581,8 @@ final class AppModel: ObservableObject {
         if isNew { WorldBuilder.start(state) }
         worldPending = state
         let total = state.views.count
-        step("views")
-        updateStep("views", counter: "\(state.next + 1) di \(total)",
+        step(stepID)
+        updateStep(stepID, counter: "\(min(state.next + 1, max(total, 1)))/\(total)",
                    fraction: Double(state.next) / Double(max(total, 1)),
                    expected: Self.worldEstimate(views: total))
         let control = worldControl
@@ -577,7 +592,7 @@ final class AppModel: ObservableObject {
                 Task { @MainActor in
                     guard let self else { return }
                     self.worldProgress = progress
-                    self.updateStep("views", counter: "\(progress.view) di \(progress.total) · \(progress.phase.rawValue)",
+                    self.updateStep(stepID, counter: "\(progress.view)/\(progress.total) · \(progress.phase.rawValue)",
                                     fraction: Double(progress.view - 1) / Double(max(progress.total, 1)),
                                     expected: Double(progress.total) * progress.secondsPerView)
                 }
@@ -586,7 +601,125 @@ final class AppModel: ObservableObject {
         }.value
         WorldBuilder.discardPending()
         worldPending = nil
-        finishJob(meta, detail: summary)
+        step("worldSave")
+        finishJob(meta, detail: prefix + summary)
+    }
+
+    // MARK: - Genera mondo (v17)
+
+    /// Fasi: "Panorama k/N", "Profondità k/N", "Splat", "Camminata k/N", "Salvataggio".
+    private static func generateSteps(_ roam: WorldGenerator.Roam) -> [(String, String, Double)] {
+        let estimate = WorldGenerator.estimate(roam: roam)
+        let perCall = estimate.seconds / Double(max(estimate.calls, 1))
+        var steps: [(String, String, Double)] = [("panorama", "Panorama", Double(WorldGenerator.tilePlan().count + 2) * perCall),
+                                                 ("panodepth", "Profondità", 30), ("gensplats", "Splat", 40)]
+        if roam != .look { steps.append(("walk", "Camminata", Double(roam.walkCalls) * perCall)) }
+        steps.append(("worldSave", "Salvataggio", 10))
+        return steps
+    }
+
+    /// Stima per il pulsante: chiamate a Moebius × tempo medio misurato per chiamata (10 s la prima volta).
+    func generateEstimate(_ roam: WorldGenerator.Roam) -> (calls: Int, seconds: Double) {
+        let e = WorldGenerator.estimate(roam: roam)
+        return (e.calls, e.seconds + photoEstimate())
+    }
+
+    private var generatorSettings: (variant: String, viewStep: Float) {
+        ((MoebiusVariant(rawValue: defaults.string(forKey: "moebiusVariant") ?? "") ?? .ftPlaces2).rawValue, Float(worldStep))
+    }
+
+    private func generateStage(from photo: SavedScene, roam: WorldGenerator.Roam, seed: UInt64) async throws {
+        let settings = generatorSettings
+        let highlight = highlightFill
+        let scale = ViewerSettings().worldScale
+        let state = try await Task.detached(priority: .userInitiated) {
+            try WorldGenerator.prepare(photo: photo, seed: seed, roam: roam, variant: settings.variant,
+                                       highlight: highlight, worldScale: scale, viewStep: settings.viewStep)
+        }.value
+        if cancelRequested { throw Cancelled() }
+        WorldGenerator.start(state)
+        try await runGenerator(state)
+    }
+
+    /// Esegue (o riprende) il generatore, poi la camminata nello stesso avanzamento.
+    private func runGenerator(_ state: WorldGenerator.State) async throws {
+        depthModel = nil
+        lama = nil
+        sharp = nil
+        genPending = state
+        let control = worldControl
+        let result = try await Task.detached(priority: .userInitiated) { [weak self] in
+            let generator = try WorldGenerator(state: state)
+            return try generator.run(progress: { progress in
+                let preview = progress.preview.map { UIImage(cgImage: $0) }
+                Task { @MainActor in
+                    guard let self else { return }
+                    switch progress.phase {
+                    case .panorama:
+                        if self.job?.steps.first(where: { $0.id == "panorama" })?.state != .running { self.step("panorama") }
+                        self.updateStep("panorama", counter: "\(progress.index)/\(progress.total)",
+                                        fraction: Double(progress.index - 1) / Double(max(progress.total, 1)))
+                        if let preview { self.job?.preview = preview }
+                    case .depth:
+                        if self.job?.steps.first(where: { $0.id == "panodepth" })?.state != .running { self.step("panodepth") }
+                        self.updateStep("panodepth", counter: "\(progress.index)/\(progress.total)",
+                                        fraction: Double(progress.index - 1) / Double(max(progress.total, 1)))
+                    case .splats:
+                        self.step("gensplats")
+                    case .save:
+                        self.step("worldSave")
+                    }
+                }
+            }, pause: { control.pause }, cancel: { control.cancel })
+        }.value
+        genPending = nil
+        scenes = SceneStore.list()
+        if let preview = SceneStore.thumbnail(result.scene.id) { job?.preview = preview }
+        if let walk = result.walk, !worldControl.cancel {
+            try await runWorld(walk, isNew: true, stepID: "walk", prefix: result.summary + " ")
+        } else {
+            finishJob(result.scene, detail: result.summary)
+        }
+    }
+
+    /// "Rigenera (altra variante)": stesso punto di partenza (foto 3D), seme diverso.
+    func regenerate(_ scene: SavedScene) async {
+        guard !isWorking, let photoID = scene.photoID,
+              let photo = SceneStore.list().first(where: { $0.id == photoID }) else {
+            lastError = "Serve la foto 3D di partenza (eliminata?)."
+            return
+        }
+        let roam = WorldGenerator.Roam(rawValue: scene.roam ?? "") ?? .steps
+        let kind = DepthSplats.Scene(rawValue: photo.sceneKind ?? "") ?? .indoor
+        begin("Genero il mondo", subtitle: "\(photo.name) · \(kind.label) · altra variante",
+              preview: SceneStore.thumbnail(photo.id), steps: Self.generateSteps(roam))
+        do {
+            var seed = UInt64.random(in: 1...UInt64(UInt32.max))
+            if seed == scene.seed { seed &+= 1 }
+            try await generateStage(from: photo, roam: roam, seed: seed)
+        } catch is Cancelled {
+            job = nil
+            endWork()
+        } catch {
+            failJob(error)
+        }
+    }
+
+    /// Riprende "Genera mondo" in sospeso.
+    func resumeGenerated() async {
+        guard !isWorking, let pending = genPending else { return }
+        begin("Genero il mondo", subtitle: "\(pending.photoName) · ripresa", preview: SceneStore.thumbnail(pending.photoID),
+              steps: Self.generateSteps(pending.roamValue))
+        do {
+            try await runGenerator(pending)
+        } catch {
+            failJob(error)
+        }
+    }
+
+    func discardGenerated() {
+        WorldGenerator.discardPending()
+        genPending = nil
     }
 
     func discardWorld() {

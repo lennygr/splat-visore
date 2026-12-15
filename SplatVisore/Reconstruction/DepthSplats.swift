@@ -149,6 +149,10 @@ enum DepthSplats {
         var floor: FloorPlane?
         var fogColor: SIMD3<Float>
         var scene: Scene
+        /// v17: colori della griglia (RGBA 8 bit) e disparità metrica (1/m) del "cielo" (t = skyDisparity),
+        /// per "Genera mondo".
+        var rgba: [UInt8] = []
+        var skyInverse: Float = 0
     }
 
     /// Uno strato nascosto: zona da ricostruire, profondità e colori dello sfondo dietro.
@@ -362,8 +366,11 @@ enum DepthSplats {
             return n
         }
         let fogColor = FogColor.from(rgba: rgba, count: gw * gh)
+        let (near, farRange) = settings.scene.range
+        var skyInverse = 1 / farRange + skyDisparity * (1 / near - 1 / farRange)
+        if let metric { skyInverse = metric.a * (bounds.lo + skyDisparity * (bounds.hi - bounds.lo)) + metric.b }
         let basis = PhotoBasis(width: gw, height: gh, focal: focal, depth: z, floor: floor,
-                               fogColor: fogColor, scene: settings.scene)
+                               fogColor: fogColor, scene: settings.scene, rgba: rgba, skyInverse: skyInverse)
         let farPixels = far.reduce(0) { $0 + ($1 ? 1 : 0) }
         var farBuffer: MetalBuffer<EncodedSplatPoint>?
         var cells = 0
@@ -1163,7 +1170,7 @@ enum DepthSplats {
     /// Il renderer lo disegna con la sola rotazione della testa: niente parallasse, mai nero.
     static func farLayer(rgba: [UInt8], far: [Bool], width w: Int, height h: Int, focal f: Float,
                          fogColor: SIMD3<Float>, worldScale s: Float,
-                         discRadius k: Float = 0.6) -> (points: [EncodedSplatPoint], cells: Int) {
+                         discRadius k: Float = 0.6, withExtension: Bool = true) -> (points: [EncodedSplatPoint], cells: Int) {
         let shC0 = SplatPoint.Color.SH_C0
         let identity = simd_quatf(ix: 0, iy: 0, iz: 0, r: 1)
         var points: [EncodedSplatPoint] = []
@@ -1180,6 +1187,8 @@ enum DepthSplats {
             }
         }
 
+        // v17: senza estensione (Genera mondo: il panorama copre il resto).
+        if !withExtension { return (points, 0) }
         // Celle dell'estensione.
         let step = extStep * .pi / 180
         let yawMax = atan(Float(w) / 2 / f) + extSide * .pi / 180

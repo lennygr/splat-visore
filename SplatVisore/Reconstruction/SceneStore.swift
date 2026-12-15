@@ -27,11 +27,16 @@ struct SavedScene: Codable, Identifiable, Hashable {
     var farCount: Int? = nil
     /// v16: splat generati da "Crea mondo", subito prima dello strato lontano (nebbia a distanza).
     var generatedCount: Int? = nil
-    /// v16: tipo per i filtri ("photo", "world", "capture", "import"); nil = scena precedente.
+    /// v16: tipo per i filtri ("photo", "world", "capture", "import"; v17 "generated"); nil = scena precedente.
     var source: String? = nil
+    /// v17 (Generato): foto 3D di partenza, seme e "Quanto in giro", per "Rigenera".
+    var photoID: UUID? = nil
+    var seed: UInt64? = nil
+    var roam: String? = nil
 
     enum Kind: String, CaseIterable {
         case photo, world, capture, imported = "import"
+        case generated
 
         var label: String {
             switch self {
@@ -39,6 +44,7 @@ struct SavedScene: Codable, Identifiable, Hashable {
             case .world: return "Mondo"
             case .capture: return "Cattura"
             case .imported: return "Importata"
+            case .generated: return "Generato"
             }
         }
     }
@@ -64,6 +70,8 @@ struct BasisInfo: Codable {
     var floor: FloorPlane?
     var fogColor: [Float]
     var scene: String
+    /// v17: disparità metrica del cielo (Genera mondo); nil nelle foto 3D precedenti.
+    var skyInverse: Float? = nil
 }
 
 enum SceneStore {
@@ -79,6 +87,10 @@ enum SceneStore {
     private static func zoneURL(_ id: UUID) -> URL { folder.appendingPathComponent("\(id.uuidString).zone") }
     private static func basisURL(_ id: UUID) -> URL { folder.appendingPathComponent("\(id.uuidString).basis") }
     private static func depthURL(_ id: UUID) -> URL { folder.appendingPathComponent("\(id.uuidString).depth") }
+    private static func colorsURL(_ id: UUID) -> URL { folder.appendingPathComponent("\(id.uuidString).rgba") }
+    static func panoramaColorURL(_ id: UUID) -> URL { folder.appendingPathComponent("\(id.uuidString).panorgb") }
+    static func panoramaDepthURL(_ id: UUID) -> URL { folder.appendingPathComponent("\(id.uuidString).panodepth") }
+    static func panoramaJPEGURL(_ id: UUID) -> URL { folder.appendingPathComponent("\(id.uuidString).pano.jpg") }
     static func thumbnailURL(_ id: UUID) -> URL { folder.appendingPathComponent("\(id.uuidString).jpg") }
 
     static func list() -> [SavedScene] {
@@ -206,9 +218,40 @@ enum SceneStore {
     static func saveBasis(_ basis: DepthSplats.PhotoBasis, for id: UUID) throws {
         let info = BasisInfo(width: basis.width, height: basis.height, focal: basis.focal, floor: basis.floor,
                              fogColor: [basis.fogColor.x, basis.fogColor.y, basis.fogColor.z],
-                             scene: basis.scene.rawValue)
+                             scene: basis.scene.rawValue, skyInverse: basis.skyInverse)
         try JSONEncoder().encode(info).write(to: basisURL(id), options: .atomic)
         try basis.depth.withUnsafeBufferPointer { Data(buffer: $0) }.write(to: depthURL(id), options: .atomic)
+        if basis.rgba.count == basis.width * basis.height * 4 {
+            try Data(basis.rgba).write(to: colorsURL(id), options: .atomic)
+        }
+    }
+
+    /// v17: colori della griglia della foto (RGBA), per "Genera mondo".
+    static func loadColors(_ id: UUID, count: Int) -> [UInt8]? {
+        guard let data = try? Data(contentsOf: colorsURL(id)), data.count == count * 4 else { return nil }
+        return [UInt8](data)
+    }
+
+    /// v17: "Genera mondo" possibile (foto 3D v17 con colori e profondità della griglia).
+    static func canGenerate(_ id: UUID) -> Bool {
+        FileManager.default.fileExists(atPath: colorsURL(id).path) && FileManager.default.fileExists(atPath: basisURL(id).path)
+    }
+
+    /// v17: panorama del mondo generato: colore RGB 8 bit e raggio (Float32, metri; 0 = lontano).
+    static func savePanorama(color: [UInt8], radius: [Float], jpeg: CGImage?, for id: UUID) throws {
+        try Data(color).write(to: panoramaColorURL(id), options: .atomic)
+        try radius.withUnsafeBufferPointer { Data(buffer: $0) }.write(to: panoramaDepthURL(id), options: .atomic)
+        if let jpeg, let destination = CGImageDestinationCreateWithURL(panoramaJPEGURL(id) as CFURL, "public.jpeg" as CFString, 1, nil) {
+            CGImageDestinationAddImage(destination, jpeg, [kCGImageDestinationLossyCompressionQuality: 0.9] as CFDictionary)
+            CGImageDestinationFinalize(destination)
+        }
+    }
+
+    static func loadPanorama(_ id: UUID, count: Int) -> (color: [UInt8], radius: [Float])? {
+        guard let color = try? Data(contentsOf: panoramaColorURL(id)), color.count == count * 3,
+              let radius = try? Data(contentsOf: panoramaDepthURL(id), options: .mappedIfSafe),
+              radius.count == count * MemoryLayout<Float>.stride else { return nil }
+        return ([UInt8](color), radius.withUnsafeBytes { Array($0.bindMemory(to: Float.self)) })
     }
 
     static func loadBasis(_ id: UUID) -> (info: BasisInfo, depth: [Float])? {
@@ -222,7 +265,8 @@ enum SceneStore {
 
     static func delete(_ meta: SavedScene) {
         for url in [dataURL(meta.id), metaURL(meta.id), zoneURL(meta.id), basisURL(meta.id), depthURL(meta.id),
-                    thumbnailURL(meta.id)] {
+                    thumbnailURL(meta.id), colorsURL(meta.id), panoramaColorURL(meta.id), panoramaDepthURL(meta.id),
+                    panoramaJPEGURL(meta.id)] {
             try? FileManager.default.removeItem(at: url)
         }
     }

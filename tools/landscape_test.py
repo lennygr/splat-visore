@@ -433,7 +433,7 @@ def render_layers(near, far, R_wc, pos, w, h, f, fog, max_r=8):
     R_cw = R_wc.T
     trans_far = np.ones(h * w)
     if far is not None and len(far['pos']):
-        bg_img, tf = wt.render_ewa(far, R_cw, np.zeros(3), w, h, f, bg=fog, max_r=max_r)
+        bg_img, tf = _render(far, R_cw, np.zeros(3), w, h, f, fog, max_r)
         trans_far = tf.ravel()
         bg = bg_img.reshape(-1, 3)
     else:

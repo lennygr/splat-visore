@@ -93,15 +93,26 @@ final class MoebiusInpainter: CropInpainter, @unchecked Sendable {
     let modelWidth = 512
     let modelHeight = 512
     let variant: MoebiusVariant
-    let options: MoebiusGenerationOptions
+    private(set) var options: MoebiusGenerationOptions
+    private let steps: Int
+    private let guidance: Float
     private var pipeline: MoebiusPipeline?
     /// Memoria del processo (phys_footprint) più alta vista durante caricamento ed esecuzione.
     private(set) var peakMB = 0
 
-    private init(variant: MoebiusVariant, pipeline: MoebiusPipeline, options: MoebiusGenerationOptions) {
+    private init(variant: MoebiusVariant, pipeline: MoebiusPipeline, options: MoebiusGenerationOptions,
+                 steps: Int, guidance: Float) {
         self.variant = variant
         self.pipeline = pipeline
         self.options = options
+        self.steps = steps
+        self.guidance = guidance
+    }
+
+    /// v17: seme della prossima chiamata (Genera mondo: seme del mondo + indice del tassello).
+    func setSeed(_ seed: UInt64) {
+        options = MoebiusGenerationOptions(steps: steps, guidanceScale: guidance, seed: seed,
+                                           strength: 0.99, pasteBack: true)
     }
 
     /// Carica il modello dal disco. Lancia un errore (senza caricare) se la memoria libera non basta.
@@ -113,7 +124,8 @@ final class MoebiusInpainter: CropInpainter, @unchecked Sendable {
         let model = try MoebiusModel.load(from: variant.directory)
         let options = MoebiusGenerationOptions(steps: steps, guidanceScale: guidance, seed: seed,
                                                strength: 0.99, pasteBack: true)
-        let inpainter = MoebiusInpainter(variant: variant, pipeline: MoebiusPipeline(model: model), options: options)
+        let inpainter = MoebiusInpainter(variant: variant, pipeline: MoebiusPipeline(model: model), options: options,
+                                         steps: steps, guidance: guidance)
         inpainter.peakMB = Self.footprintMB()
         return inpainter
     }
