@@ -229,6 +229,8 @@ final class WorldBuilder: @unchecked Sendable {
     /// Splat della foto livellati (per il salvataggio finale) e splat generati.
     private var basePoints: [EncodedSplatPoint] = []
     private var generatedPoints: [EncodedSplatPoint] = []
+    /// v16: strato lontano della foto (livellato), salvato in fondo al mondo; non entra nelle viste.
+    private var farPoints: [EncodedSplatPoint] = []
     private var voxels = Set<SIMD4<Int32>>()
 
     private var moebius: MoebiusInpainter?
@@ -255,9 +257,16 @@ final class WorldBuilder: @unchecked Sendable {
     }
 
     private func loadCloud() throws {
-        let points = try SceneStore.loadPoints(source)
+        var points = try SceneStore.loadPoints(source)
         let rotation = simd_float3x3(level)
         let c0 = SplatPoint.Color.SH_C0
+        let farCount = min(max(source.farCount ?? 0, 0), points.count)
+        for point in points.suffix(farCount) {
+            let cov = rotation * point.covarianceMatrix * rotation.transpose
+            farPoints.append(EncodedSplatPoint(position: level.act(point.positionVector), colorSH0: point.sh0,
+                                               opacity: point.opacityValue, covariance: cov))
+        }
+        points.removeLast(farCount)
         basePoints.reserveCapacity(points.count)
         positions.reserveCapacity(points.count)
         colors.reserveCapacity(points.count)
@@ -829,7 +838,11 @@ final class WorldBuilder: @unchecked Sendable {
                 let ui = Int(u), vi = Int(v)
                 var zmax: Float = 0
                 for yy in max(0, vi - r)...min(photoH - 1, vi + r) {
-                    for xx in max(0, ui - r)...min(photoW - 1, ui + r) { zmax = max(zmax, photoDepth[yy * photoW + xx]) }
+                    for xx in max(0, ui - r)...min(photoW - 1, ui + r) {
+                        // v16: 0 = strato lontano (cielo, montagne): infinitamente lontano, niente davanti.
+                        let zp = photoDepth[yy * photoW + xx]
+                        zmax = max(zmax, zp > 0 ? zp : .greatestFiniteMagnitude)
+                    }
                 }
                 guard zc >= 0.95 * zmax else { continue }
                 let push = max(1, 1.01 * zmax / zc)
@@ -877,30 +890,40 @@ final class WorldBuilder: @unchecked Sendable {
         let meta = SavedScene(id: UUID(),
                               name: "Mondo – \(formatter.string(from: Date()))",
                               date: Date(),
-                              splatCount: basePoints.count + generatedPoints.count,
+                              splatCount: basePoints.count + generatedPoints.count + farPoints.count,
                               isSpatial: source.isSpatial,
                               baselineMeters: source.baselineMeters,
                               fogColor: state.fogColor,
                               fogDistance: Self.fogDistance(kind),
                               isWorld: true,
                               hasBasis: false,
-                              sceneKind: state.sceneKind)
+                              sceneKind: state.sceneKind,
+                              farCount: farPoints.count,
+                              generatedCount: generatedPoints.count,
+                              source: SavedScene.Kind.world.rawValue)
+        // v16: [noti][generati][lontani]: solo i generati hanno la nebbia a distanza.
         try basePoints.withUnsafeBufferPointer { base in
-            try generatedPoints.withUnsafeBufferPointer { extra in
+            try (generatedPoints + farPoints).withUnsafeBufferPointer { extra in
                 try SceneStore.save(points: base, extra: extra, meta: meta)
             }
+        }
+        let thumbnail = SceneStore.thumbnailURL(source.id)
+        if FileManager.default.fileExists(atPath: thumbnail.path) {
+            try? FileManager.default.copyItem(at: thumbnail, to: SceneStore.thumbnailURL(meta.id))
         }
         try SceneStore.saveZone(state.zone, for: meta.id)
         Self.save(state)
         return meta
     }
 
-    /// Distanza D della nebbia: Interno 8 m, Misto 20 m, Esterno 40 m.
+    /// Distanza D della nebbia (v16: solo sugli splat generati): Interno 8 m, Misto 20 m, Esterno 40 m,
+    /// Paesaggio 60 m.
     static func fogDistance(_ scene: DepthSplats.Scene) -> Float {
         switch scene {
         case .indoor: return 8
         case .mixed: return 20
         case .outdoor: return 40
+        case .landscape: return 60
         }
     }
 

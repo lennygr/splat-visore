@@ -114,7 +114,8 @@ public final class SplatRenderer: @unchecked Sendable {
         var splatCount: UInt32
         var shDegree: UInt8                   // SHDegree enum value
         var enabled: UInt8                    // Non-zero = enabled for rendering
-        var _shPadding: (UInt8, UInt8) = (0, 0)
+        var layerFlags: UInt8 = 0             // [SplatVisore] vedi SplatChunk.layerFlags
+        var _shPadding: UInt8 = 0
     }
 
     public let device: MTLDevice
@@ -713,7 +714,8 @@ public final class SplatRenderer: @unchecked Sendable {
                 shCoefficientsPointer: shPointer,
                 splatCount: UInt32(entry.chunk.splatCount),
                 shDegree: entry.chunk.shDegree.rawValue,
-                enabled: entry.isEnabled ? 1 : 0
+                enabled: entry.isEnabled ? 1 : 0,
+                layerFlags: entry.chunk.layerFlags
             )
         }
 

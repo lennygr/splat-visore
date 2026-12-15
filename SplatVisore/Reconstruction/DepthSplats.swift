@@ -17,6 +17,8 @@ import SplatIO
 enum DepthSplats {
     enum Scene: String, CaseIterable, Identifiable {
         case indoor, mixed, outdoor
+        /// v16: montagne e orizzonte lontano (strato vicino 2–200 m, il resto nello strato lontano).
+        case landscape
 
         var id: String { rawValue }
 
@@ -25,6 +27,7 @@ enum DepthSplats {
             case .indoor: return "Interno"
             case .mixed: return "Misto"
             case .outdoor: return "Esterno"
+            case .landscape: return "Paesaggio"
             }
         }
 
@@ -34,8 +37,42 @@ enum DepthSplats {
             case .indoor: return (0.7, 6)
             case .mixed: return (1, 15)
             case .outdoor: return (1.5, 50)
+            case .landscape: return (2, 2000)
             }
         }
+
+        /// v16: oltre questa distanza (metri) gli splat vanno nello strato lontano, col cielo
+        /// (tools/landscape_test.py FAR_THRESHOLD). nil = niente strato lontano.
+        var farThreshold: Float? {
+            switch self {
+            case .landscape: return 200
+            case .outdoor: return 150
+            case .indoor, .mixed: return nil
+            }
+        }
+    }
+
+    // Parametri v16 (tools/landscape_test.py, stessi nomi).
+    static let skinJump: Float = 0.06
+    static let jumpRatio: Float = 3
+    static let snapJump: Float = 0.10
+    static let normalRadius = 3
+    static let maxStretch: Float = 4
+    /// Sotto quest'angolo tra normale e raggio il disco resta rivolto alla camera.
+    static let tangentMinAngle: Float = 60
+    static let skyDisparity: Float = 0.01
+    static let farDepth: Float = 300
+    static let extRadius: Float = 450
+    static let extStep: Float = 1
+    static let extSide: Float = 40
+    static let extFogDegrees: Float = 10
+    static let autoSky: Float = 0.05
+    static let autoHorizon: Float = 0.05
+
+    /// v16: fasi per l'avanzamento.
+    enum Phase {
+        case layers
+        case splats
     }
 
     struct Settings {
@@ -91,6 +128,13 @@ enum DepthSplats {
         let skinCount: Int
         /// Splat del pavimento stesi lungo il pavimento.
         let floorCount: Int
+        /// v16: strato lontano (cielo, montagne, estensione oltre i bordi della foto) e suoi conteggi.
+        let far: MetalBuffer<EncodedSplatPoint>?
+        let farPixels: Int
+        let extensionCells: Int
+        let skyPixels: Int
+        /// v16: splat stesi sul piano tangente (pendenze viste di sbieco).
+        let tangentCount: Int
 
         var background: Int { layerSplats.reduce(0, +) }
     }
@@ -126,7 +170,8 @@ enum DepthSplats {
                                 settings: Settings,
                                 metric: StereoDepth.Fit? = nil,
                                 fill: FillModels? = nil,
-                                device: MTLDevice) throws -> Output {
+                                device: MTLDevice,
+                                progress: ((Phase) -> Void)? = nil) throws -> Output {
         let scale = min(1, Double(settings.longSide) / Double(max(image.width, image.height)),
                         (Double(settings.maxGridPixels) / Double(image.width * image.height)).squareRoot())
         let gw = max(2, Int((Double(image.width) * scale).rounded()))
@@ -134,17 +179,37 @@ enum DepthSplats {
         let focal = Float((focalLengthPixels > 0 ? focalLengthPixels : 0.8 * Double(max(image.width, image.height))) * scale)
 
         let rgba = try colors(image, width: gw, height: gh)
-        // v15: disparità ingrandita guidata dal colore (i salti cadono sui bordi veri della foto),
-        // poi i pixel "volanti" entro 2 px da un salto vanno al lato più vicino.
+        // v15: disparità ingrandita guidata dal colore (i salti cadono sui bordi veri della foto).
         let guided = guidedDisparity(depth, rgba: rgba, width: gw, height: gh)
         var z = metricDepth(depth, guided: guided, width: gw, height: gh, scene: settings.scene, metric: metric)
-        snapEdges(&z, width: gw, height: gh, radius: 2)
+        // v16: cielo e oltre la soglia -> strato lontano (poi z = 0 nello strato vicino).
+        let bounds = disparityBounds(depth)
+        var far = [Bool](repeating: false, count: gw * gh)
+        var skyPixels = 0
+        if let threshold = settings.scene.farThreshold {
+            let t = guided.map { v -> Float in
+                let d = v.isFinite ? v : bounds.lo
+                return min(max((d - bounds.lo) / (bounds.hi - bounds.lo), 0), 1)
+            }
+            let sky = skyMask(t, width: gw, height: gh)
+            for i in 0..<(gw * gh) where sky[i] || z[i] > threshold {
+                far[i] = true
+                if sky[i] { skyPixels += 1 }
+            }
+        }
+        // v16: i pixel "volanti" vanno al lato più vicino solo vicino ai salti di disparità
+        // (non sulle pendenze continue, dove la disparità cambia in modo lineare).
+        var edges = depthEdges(z, width: gw, height: gh)
+        snapEdges(&z, width: gw, height: gh, radius: 2, near: edgePixels(edges, width: gw, height: gh))
+        for i in 0..<(gw * gh) where far[i] { z[i] = 0 }
+        edges = depthEdges(z, width: gw, height: gh)
 
-        // Pavimento (RANSAC) e splat "a pelle" (tools/world_test.py).
+        // Pavimento (RANSAC), splat "a pelle" (solo sui salti) e normali delle superfici.
         let floor = FloorPlane.detect(z: z, width: gw, height: gh, focal: focal)
         let floorMask = floor?.inliers(z: z, width: gw, height: gh, focal: focal)
             ?? [Bool](repeating: false, count: gw * gh)
-        let skin = skinMask(z: z, width: gw, height: gh, focal: focal, floor: floorMask)
+        let skin = skinMask(edges: edges, width: gw, height: gh)
+        let normals = surfaceNormals(z: z, edges: edges, width: gw, height: gh, focal: focal)
 
         // Strati nascosti: cosa c'è dietro i bordi degli oggetti, visibile muovendo la testa.
         // Ogni strato lavora sull'immagine e sulla profondità "composte" del precedente
@@ -154,6 +219,7 @@ enum DepthSplats {
         var compositeColors = rgba
         var compositeDepth = z
         var allowed = [Bool](repeating: true, count: gw * gh)
+        progress?(.layers)
         for _ in 0..<max(0, settings.maxLayers) {
             guard let layer = fillLayer(rgba: compositeColors, z: compositeDepth, allowed: allowed,
                                         width: gw, height: gh, focal: focal, maxTravel: settings.maxTravel,
@@ -168,6 +234,7 @@ enum DepthSplats {
             allowed = layer.mask
         }
         fill?.finish()
+        progress?(.splats)
         let splatStart = Date()
 
         // Tetto: gli splat nascosti non superano il 60% dei visibili né il tetto totale;
@@ -184,10 +251,13 @@ enum DepthSplats {
         var written = 0
         var skinCount = 0
         var floorCount = 0
+        var tangentCount = 0
         let k = settings.discRadius
+        let cosTangent = cos(tangentMinAngle * .pi / 180)
         for y in 0..<gh {
             for x in 0..<gw {
                 let i = y * gw + x
+                guard z[i] > 0 else { continue }   // strato lontano
                 if skin[i] {
                     // Scartato: diventa un buco, coperto dagli strati nascosti e da "Crea mondo".
                     skinCount += 1
@@ -220,6 +290,29 @@ enum DepthSplats {
                                                                    rotation: rotation)
                         written += 1
                         floorCount += 1
+                        continue
+                    }
+                }
+                // v16: superfici viste di sbieco (> 60° tra normale e raggio): disco sul piano tangente,
+                // allungato di 1/cos(θ) lungo la pendenza (al massimo 4×): niente strisce a zebra.
+                let n = normals[i]
+                let ray = simd_normalize(meters)
+                let cosAngle = abs(simd_dot(ray, n))
+                if cosAngle < cosTangent {
+                    var along = ray - simd_dot(ray, n) * n
+                    let length = simd_length(along)
+                    if length > 1e-4 {
+                        along /= length
+                        let side = simd_cross(n, along)
+                        let stretch = min(1 / max(cosAngle, 1e-3), maxStretch)
+                        let rotation = simd_quatf(simd_float3x3(columns: (along, side, n)))
+                        buffer.values[written] = EncodedSplatPoint(position: position,
+                                                                   colorSH0: (color - 0.5) / shC0,
+                                                                   opacity: 0.98,
+                                                                   scale: SIMD3(radius * stretch, radius, radius * 0.3),
+                                                                   rotation: rotation)
+                        written += 1
+                        tangentCount += 1
                         continue
                     }
                 }
@@ -268,8 +361,23 @@ enum DepthSplats {
             }
             return n
         }
+        let fogColor = FogColor.from(rgba: rgba, count: gw * gh)
         let basis = PhotoBasis(width: gw, height: gh, focal: focal, depth: z, floor: floor,
-                               fogColor: FogColor.from(rgba: rgba, count: gw * gh), scene: settings.scene)
+                               fogColor: fogColor, scene: settings.scene)
+        let farPixels = far.reduce(0) { $0 + ($1 ? 1 : 0) }
+        var farBuffer: MetalBuffer<EncodedSplatPoint>?
+        var cells = 0
+        if farPixels > 0 {
+            let layer = farLayer(rgba: rgba, far: far, width: gw, height: gh, focal: focal,
+                                 fogColor: fogColor, worldScale: s)
+            cells = layer.cells
+            let b = try MetalBuffer<EncodedSplatPoint>(device: device, capacity: max(1, layer.points.count))
+            layer.points.withUnsafeBufferPointer { src in
+                if let base = src.baseAddress { b.values.update(from: base, count: src.count) }
+            }
+            b.count = layer.points.count
+            farBuffer = b
+        }
         return Output(buffer: buffer,
                       layerSplats: perLayer,
                       lamaCrops: layers.reduce(0) { $0 + $1.crops },
@@ -278,7 +386,12 @@ enum DepthSplats {
                       timings: timings,
                       basis: basis,
                       skinCount: skinCount,
-                      floorCount: floorCount)
+                      floorCount: floorCount,
+                      far: farBuffer,
+                      farPixels: farPixels,
+                      extensionCells: cells,
+                      skyPixels: skyPixels,
+                      tangentCount: tangentCount)
     }
 
     /// Uno strato del riempimento dietro i bordi ("3D Photography using Context-aware Layered
@@ -537,9 +650,8 @@ enum DepthSplats {
 
     /// Disparità relativa -> metri sulla griglia. `guided`: disparità già ingrandita sulla griglia
     /// (guidedDisparity); gli estremi robusti si calcolano sulla mappa originale.
-    private static func metricDepth(_ depth: DepthMap, guided: [Float], width: Int, height: Int, scene: Scene,
-                                    metric: StereoDepth.Fit?) -> [Float] {
-        // Estremi robusti (2° e 98° percentile) per ignorare pochi pixel anomali.
+    /// Estremi robusti (2° e 98° percentile) della disparità, per ignorare pochi pixel anomali.
+    static func disparityBounds(_ depth: DepthMap) -> (lo: Float, hi: Float) {
         let step = max(1, depth.values.count / 100_000)
         var sample: [Float] = []
         var k = 0
@@ -551,6 +663,12 @@ enum DepthSplats {
         var lo: Float = sample.isEmpty ? 0 : sample[Int(Float(sample.count - 1) * 0.02)]
         var hi: Float = sample.isEmpty ? 1 : sample[Int(Float(sample.count - 1) * 0.98)]
         if !(hi - lo > 1e-6) { lo = 0; hi = max(lo + 1, hi) }
+        return (lo, hi)
+    }
+
+    private static func metricDepth(_ depth: DepthMap, guided: [Float], width: Int, height: Int, scene: Scene,
+                                    metric: StereoDepth.Fit?) -> [Float] {
+        let (lo, hi) = disparityBounds(depth)
 
         let (near, far) = scene.range
         let invNear = 1 / near
@@ -754,7 +872,7 @@ enum DepthSplats {
     /// Dove la profondità salta di più del 10% nel vicinato (2r+1)×(2r+1), il pixel va sul lato
     /// più vicino (minimo o massimo del vicinato): i pixel "volanti" a metà tra primo piano e sfondo
     /// spariscono. I valori ≤ 0 (profondità non valida) vengono ignorati. Minimo e massimo separabili.
-    static func snapEdges(_ z: inout [Float], width w: Int, height h: Int, radius r: Int = 1) {
+    static func snapEdges(_ z: inout [Float], width w: Int, height h: Int, radius r: Int = 1, near: [Bool]? = nil) {
         guard w > 2 * r, h > 2 * r else { return }
         let n = w * h
         var rowMin = [Float](repeating: .greatestFiniteMagnitude, count: n)
@@ -778,6 +896,7 @@ enum DepthSplats {
             for x in 0..<w {
                 let v = source[y * w + x]
                 guard v > 0 else { continue }
+                if let near, !near[y * w + x] { continue }
                 var zMin = Float.greatestFiniteMagnitude
                 var zMax: Float = 0
                 for yy in max(0, y - r)...min(h - 1, y + r) {
@@ -848,79 +967,319 @@ enum DepthSplats {
         return out
     }
 
-    /// Media separabile (2r+1) dei soli vicini continui (salto < 10%): normali meno rumorose.
-    static func edgeAwareSmooth(_ z: [Float], width w: Int, height h: Int, radius r: Int) -> [Float] {
-        var current = z
-        for horizontal in [true, false] {
-            var next = current
-            for y in 0..<h {
-                for x in 0..<w {
-                    let i = y * w + x
-                    let v = current[i]
-                    guard v > 0 else { continue }
-                    var sum: Float = 0
-                    var count: Float = 0
-                    for k in -r...r {
-                        let xx = horizontal ? x + k : x
-                        let yy = horizontal ? y : y + k
-                        guard xx >= 0, xx < w, yy >= 0, yy < h else { continue }
-                        let nb = current[yy * w + xx]
-                        guard nb > 0, abs(nb - v) < 0.1 * v else { continue }
-                        sum += nb
-                        count += 1
-                    }
-                    next[i] = count > 0 ? sum / count : v
-                }
-            }
-            current = next
-        }
-        return current
+    // MARK: - v16: salti, normali, strato lontano (tools/landscape_test.py, stessi nomi)
+
+    /// Salti tra pixel vicini: `x[i]` tra i e i+1, `y[i]` tra i e i+w.
+    struct Edges {
+        var x: [Bool]
+        var y: [Bool]
     }
 
-    /// Splat "a pelle" (tools/world_test.py skin_mask): normale stimata (dai vicini continui, sulla
-    /// profondità lisciata 7×7) quasi parallela al raggio della foto, cioè angolo normale/raggio > 75°,
-    /// oppure salto relativo > 6% con entrambi i vicini (rampa). Il pavimento non è pelle.
-    static func skinMask(z: [Float], width w: Int, height h: Int, focal: Float, floor: [Bool]) -> [Bool] {
-        let smooth = edgeAwareSmooth(z, width: w, height: h, radius: 3)
-        let cosLimit = cos(Float(75) * .pi / 180)
-        let maxJump: Float = 0.06
-        var skin = [Bool](repeating: false, count: w * h)
-        @inline(__always) func point(_ x: Int, _ y: Int, _ zz: [Float]) -> SIMD3<Float> {
-            FloorPlane.point(x: x, y: y, z: zz[y * w + x], width: w, height: h, focal: focal)
+    /// Salto = passo di disparità relativo > `skinJump` (6%) e > `jumpRatio` (3) × il più piccolo dei
+    /// passi a due pixel di distanza. Su un piano la disparità è lineare nell'immagine: i passi restano
+    /// uguali e una pendenza continua, anche vista di sbieco, non è un salto. Pixel non validi (z ≤ 0):
+    /// nessun salto.
+    static func depthEdges(_ z: [Float], width w: Int, height h: Int) -> Edges {
+        let n = w * h
+        var d = [Float](repeating: 0, count: n)
+        for i in 0..<n where z[i] > 0 { d[i] = 1 / z[i] }
+        var sx = [Float](repeating: 0, count: n)
+        var sy = [Float](repeating: 0, count: n)
+        for y in 0..<h {
+            for x in 0..<(w - 1) {
+                let i = y * w + x
+                if d[i] > 0 && d[i + 1] > 0 { sx[i] = abs(d[i + 1] - d[i]) }
+            }
         }
+        for y in 0..<(h - 1) {
+            for x in 0..<w {
+                let i = y * w + x
+                if d[i] > 0 && d[i + w] > 0 { sy[i] = abs(d[i + w] - d[i]) }
+            }
+        }
+        var ex = [Bool](repeating: false, count: n)
+        var ey = [Bool](repeating: false, count: n)
+        for y in 0..<h {
+            for x in 0..<(w - 1) {
+                let i = y * w + x
+                let step = sx[i]
+                guard step > 0, step / max(d[i], d[i + 1]) > skinJump else { continue }
+                let before = x >= 2 ? sx[i - 2] : 0
+                let after = x + 2 < w - 1 ? sx[i + 2] : 0
+                ex[i] = step > jumpRatio * min(before, after)
+            }
+        }
+        for y in 0..<(h - 1) {
+            for x in 0..<w {
+                let i = y * w + x
+                let step = sy[i]
+                guard step > 0, step / max(d[i], d[i + w]) > skinJump else { continue }
+                let before = y >= 2 ? sy[i - 2 * w] : 0
+                let after = y + 2 < h - 1 ? sy[i + 2 * w] : 0
+                ey[i] = step > jumpRatio * min(before, after)
+            }
+        }
+        return Edges(x: ex, y: ey)
+    }
+
+    /// Pixel accanto a un salto, allargati di `radius` (finestra quadrata): dove agisce snapEdges.
+    static func edgePixels(_ edges: Edges, width w: Int, height h: Int, radius: Int = 2) -> [Bool] {
+        let n = w * h
+        var mark = [Bool](repeating: false, count: n)
+        for i in 0..<n {
+            if edges.x[i] { mark[i] = true; if i + 1 < n { mark[i + 1] = true } }
+            if edges.y[i] { mark[i] = true; if i + w < n { mark[i + w] = true } }
+        }
+        var rows = [Bool](repeating: false, count: n)
+        for y in 0..<h {
+            for x in 0..<w where mark[y * w + x] {
+                for xx in max(0, x - radius)...min(w - 1, x + radius) { rows[y * w + xx] = true }
+            }
+        }
+        var out = [Bool](repeating: false, count: n)
+        for y in 0..<h {
+            for x in 0..<w where rows[y * w + x] {
+                for yy in max(0, y - radius)...min(h - 1, y + radius) { out[yy * w + x] = true }
+            }
+        }
+        return out
+    }
+
+    /// Splat "a pelle" (v16): solo sui salti, cioè pixel con un salto su entrambi i lati (orizzontale
+    /// o verticale), i pixel "volanti" tra primo piano e sfondo. Le pendenze continue restano.
+    static func skinMask(edges: Edges, width w: Int, height h: Int) -> [Bool] {
+        var skin = [Bool](repeating: false, count: w * h)
         for y in 0..<h {
             for x in 0..<w {
                 let i = y * w + x
-                let zi = z[i]
-                guard zi > 0, !floor[i] else { continue }
-                // Salto con i vicini (profondità vera): rampa se salta da entrambi i lati.
-                var jumpX = Float.greatestFiniteMagnitude, jumpY = Float.greatestFiniteMagnitude
-                if x > 0, z[i - 1] > 0 { jumpX = min(jumpX, abs(zi - z[i - 1]) / zi) }
-                if x < w - 1, z[i + 1] > 0 { jumpX = min(jumpX, abs(z[i + 1] - zi) / zi) }
-                if y > 0, z[i - w] > 0 { jumpY = min(jumpY, abs(zi - z[i - w]) / zi) }
-                if y < h - 1, z[i + w] > 0 { jumpY = min(jumpY, abs(z[i + w] - zi) / zi) }
-                if (jumpX > maxJump && jumpX < .greatestFiniteMagnitude) || (jumpY > maxJump && jumpY < .greatestFiniteMagnitude) {
-                    skin[i] = true
-                    continue
-                }
-                // Tangenti sulla profondità lisciata, dal lato più continuo.
-                let si = smooth[i]
-                guard si > 0 else { continue }
-                let p = point(x, y, smooth)
-                var tx = SIMD3<Float>.zero, ty = SIMD3<Float>.zero
-                var best = Float.greatestFiniteMagnitude
-                if x < w - 1, smooth[i + 1] > 0, abs(smooth[i + 1] - si) < best { best = abs(smooth[i + 1] - si); tx = point(x + 1, y, smooth) - p }
-                if x > 0, smooth[i - 1] > 0, abs(si - smooth[i - 1]) < best { tx = p - point(x - 1, y, smooth) }
-                best = .greatestFiniteMagnitude
-                if y < h - 1, smooth[i + w] > 0, abs(smooth[i + w] - si) < best { best = abs(smooth[i + w] - si); ty = point(x, y + 1, smooth) - p }
-                if y > 0, smooth[i - w] > 0, abs(si - smooth[i - w]) < best { ty = p - point(x, y - 1, smooth) }
-                let n = simd_cross(tx, ty)
-                let nl = simd_length(n)
-                guard nl > 1e-12 else { continue }
-                let cosAngle = abs(simd_dot(n, p)) / (nl * simd_length(p))
-                if cosAngle < cosLimit { skin[i] = true }
+                if x > 0 && x < w - 1 && edges.x[i - 1] && edges.x[i] { skin[i] = true }
+                if y > 0 && y < h - 1 && edges.y[i - w] && edges.y[i] { skin[i] = true }
             }
         }
         return skin
+    }
+
+    /// Media separabile (2r+1) della disparità senza attraversare salti: su un piano resta esatta.
+    static func smoothDisparity(z: [Float], edges: Edges, width w: Int, height h: Int, radius r: Int) -> [Float] {
+        let n = w * h
+        var d = [Float](repeating: 0, count: n)
+        for i in 0..<n where z[i] > 0 { d[i] = 1 / z[i] }
+        // Orizzontale.
+        var next = d
+        var cum = [Int32](repeating: 0, count: max(w, h))
+        for y in 0..<h {
+            cum[0] = 0
+            for x in 1..<w { cum[x] = cum[x - 1] + (edges.x[y * w + x - 1] ? 1 : 0) }
+            for x in 0..<w {
+                var sum: Float = 0
+                var count: Float = 0
+                for xx in max(0, x - r)...min(w - 1, x + r) where cum[xx] == cum[x] && z[y * w + xx] > 0 {
+                    sum += d[y * w + xx]
+                    count += 1
+                }
+                if count > 0 { next[y * w + x] = sum / count }
+            }
+        }
+        d = next
+        // Verticale.
+        for x in 0..<w {
+            cum[0] = 0
+            for y in 1..<h { cum[y] = cum[y - 1] + (edges.y[(y - 1) * w + x] ? 1 : 0) }
+            for y in 0..<h {
+                var sum: Float = 0
+                var count: Float = 0
+                for yy in max(0, y - r)...min(h - 1, y + r) where cum[yy] == cum[y] && z[yy * w + x] > 0 {
+                    sum += d[yy * w + x]
+                    count += 1
+                }
+                if count > 0 { next[y * w + x] = sum / count }
+            }
+        }
+        return next
+    }
+
+    /// Normali delle superfici (coordinate del progetto) dalla disparità lisciata: tangenti dai vicini
+    /// senza salto (centrali se ci sono entrambi). Senza vicini: −raggio (disco rivolto alla camera).
+    static func surfaceNormals(z: [Float], edges: Edges, width w: Int, height h: Int, focal: Float) -> [SIMD3<Float>] {
+        let ds = smoothDisparity(z: z, edges: edges, width: w, height: h, radius: normalRadius)
+        @inline(__always) func point(_ x: Int, _ y: Int) -> SIMD3<Float> {
+            let v = ds[y * w + x]
+            return FloorPlane.point(x: x, y: y, z: v > 0 ? 1 / v : 0, width: w, height: h, focal: focal)
+        }
+        var normals = [SIMD3<Float>](repeating: SIMD3(0, 0, 1), count: w * h)
+        for y in 0..<h {
+            for x in 0..<w {
+                let i = y * w + x
+                guard z[i] > 0 else { continue }
+                let p = point(x, y)
+                let fx = x < w - 1 && !edges.x[i] && z[i + 1] > 0
+                let bx = x > 0 && !edges.x[i - 1] && z[i - 1] > 0
+                let fy = y < h - 1 && !edges.y[i] && z[i + w] > 0
+                let by = y > 0 && !edges.y[i - w] && z[i - w] > 0
+                var tx = SIMD3<Float>.zero, ty = SIMD3<Float>.zero
+                if fx && bx { tx = 0.5 * (point(x + 1, y) - point(x - 1, y)) }
+                else if fx { tx = point(x + 1, y) - p }
+                else if bx { tx = p - point(x - 1, y) }
+                if fy && by { ty = 0.5 * (point(x, y + 1) - point(x, y - 1)) }
+                else if fy { ty = point(x, y + 1) - p }
+                else if by { ty = p - point(x, y - 1) }
+                let n = simd_cross(tx, ty)
+                let length = simd_length(n)
+                if (fx || bx) && (fy || by) && length > 1e-12 {
+                    normals[i] = n / length
+                } else {
+                    let ray = FloorPlane.point(x: x, y: y, z: z[i], width: w, height: h, focal: focal)
+                    normals[i] = -simd_normalize(ray)
+                }
+            }
+        }
+        return normals
+    }
+
+    /// Cielo: disparità normalizzata (0–1) < `skyDisparity`, collegata (4 vicini) al bordo alto.
+    static func skyMask(_ t: [Float], width w: Int, height h: Int) -> [Bool] {
+        var sky = [Bool](repeating: false, count: w * h)
+        var stack: [Int] = []
+        for x in 0..<w where t[x] < skyDisparity { sky[x] = true; stack.append(x) }
+        while let p = stack.popLast() {
+            let x = p % w, y = p / w
+            for (q, ok) in [(p - 1, x > 0), (p + 1, x < w - 1), (p - w, y > 0), (p + w, y < h - 1)] where ok {
+                if !sky[q] && t[q] < skyDisparity { sky[q] = true; stack.append(q) }
+            }
+        }
+        return sky
+    }
+
+    /// Direzione (coordinate del progetto) per yaw (positivo = a sinistra) e pitch in radianti.
+    @inline(__always) static func direction(yaw: Float, pitch: Float) -> SIMD3<Float> {
+        SIMD3(-sin(yaw) * cos(pitch), sin(pitch), -cos(yaw) * cos(pitch))
+    }
+
+    /// Strato lontano: i pixel lontani della foto (cielo, montagne) su un piano a `farDepth` (300 m)
+    /// lungo il loro raggio, più l'estensione oltre i bordi: celle di `extStep` (1°) su yaw ±(FOV/2 + 40°)
+    /// e pitch dal fondo della foto allo zenit, a `extRadius` (450 m, dietro i pixel). Colore delle celle =
+    /// push-pull dei colori lontani della foto; sotto l'orizzonte, dove non ci sono pixel lontani, sfumatura
+    /// verso la nebbia fino a −`extFogDegrees`. Le celle tutte dentro la foto e tutte lontane si saltano.
+    /// Il renderer lo disegna con la sola rotazione della testa: niente parallasse, mai nero.
+    static func farLayer(rgba: [UInt8], far: [Bool], width w: Int, height h: Int, focal f: Float,
+                         fogColor: SIMD3<Float>, worldScale s: Float,
+                         discRadius k: Float = 0.6) -> (points: [EncodedSplatPoint], cells: Int) {
+        let shC0 = SplatPoint.Color.SH_C0
+        let identity = simd_quatf(ix: 0, iy: 0, iz: 0, r: 1)
+        var points: [EncodedSplatPoint] = []
+        let cx = Float(w) / 2, cy = Float(h) / 2
+        let r = k * farDepth / f * s
+        for y in 0..<h {
+            for x in 0..<w where far[y * w + x] {
+                let i = y * w + x
+                let position = SIMD3<Float>((Float(x) + 0.5 - cx) / f * farDepth,
+                                            -(Float(y) + 0.5 - cy) / f * farDepth, -farDepth) * s
+                let color = SIMD3<Float>(Float(rgba[i * 4]), Float(rgba[i * 4 + 1]), Float(rgba[i * 4 + 2])) / 255
+                points.append(EncodedSplatPoint(position: position, colorSH0: (color - 0.5) / shC0, opacity: 0.98,
+                                                scale: SIMD3(r, r, r * 0.3), rotation: identity))
+            }
+        }
+
+        // Celle dell'estensione.
+        let step = extStep * .pi / 180
+        let yawMax = atan(Float(w) / 2 / f) + extSide * .pi / 180
+        let pitchMin = -atan(Float(h) / 2 / f)
+        let ny = Int((2 * yawMax / step).rounded(.up))
+        let np = Int(((Float.pi / 2 - pitchMin) / step).rounded(.up))
+        let dYaw = 2 * yawMax / Float(ny)
+        let dPitch = (Float.pi / 2 - pitchMin) / Float(np)
+        var total = [Int32](repeating: 0, count: ny * np)
+        var farCount = [Int32](repeating: 0, count: ny * np)
+        var sum = [SIMD3<Float>](repeating: .zero, count: ny * np)
+        for y in 0..<h {
+            for x in 0..<w {
+                let d = simd_normalize(SIMD3<Float>((Float(x) + 0.5 - cx) / f, -(Float(y) + 0.5 - cy) / f, -1))
+                let yaw = atan2(-d.x, -d.z)
+                let pitch = asin(d.y)
+                guard pitch >= pitchMin else { continue }
+                let iy = min(max(Int((yaw + yawMax) / dYaw), 0), ny - 1)
+                let ip = min(max(Int((pitch - pitchMin) / dPitch), 0), np - 1)
+                let c = ip * ny + iy
+                total[c] += 1
+                let i = y * w + x
+                if far[i] {
+                    farCount[c] += 1
+                    sum[c] += SIMD3<Float>(Float(rgba[i * 4]), Float(rgba[i * 4 + 1]), Float(rgba[i * 4 + 2])) / 255
+                }
+            }
+        }
+        var channels: [[Float]] = []
+        var weight = [Float](repeating: 0, count: ny * np)
+        for c in 0..<(ny * np) where farCount[c] > 0 { weight[c] = 1 }
+        for channel in 0..<3 {
+            var value = [Float](repeating: 0, count: ny * np)
+            for c in 0..<(ny * np) where farCount[c] > 0 { value[c] = sum[c][channel] / Float(farCount[c]) }
+            channels.append(pushPull(value, weight, width: ny, height: np))
+        }
+        var cells = 0
+        for ip in 0..<np {
+            let pitch = pitchMin + (Float(ip) + 0.5) * dPitch
+            for iy in 0..<ny {
+                let yaw = -yawMax + (Float(iy) + 0.5) * dYaw
+                let c = ip * ny + iy
+                // Saltata se tutta dentro la foto e tutta lontana.
+                if total[c] > 0 && farCount[c] == total[c] {
+                    var inside = true
+                    for sp: Float in [-0.5, 0.5] {
+                        for sy: Float in [-0.5, 0.5] {
+                            let d = direction(yaw: yaw + sy * dYaw, pitch: pitch + sp * dPitch)
+                            let zc = -d.z
+                            let u = f * d.x / max(zc, 1e-9) + cx, v = -f * d.y / max(zc, 1e-9) + cy
+                            if !(zc > 0 && u >= 0 && u <= Float(w) && v >= 0 && v <= Float(h)) { inside = false }
+                        }
+                    }
+                    if inside { continue }
+                }
+                var color = SIMD3<Float>(channels[0][c], channels[1][c], channels[2][c])
+                if pitch < 0 && farCount[c] == 0 {
+                    let t = min(max(-pitch * 180 / .pi / extFogDegrees, 0), 1)
+                    color = (1 - t) * color + t * fogColor
+                }
+                color = simd_clamp(color, SIMD3(repeating: 0), SIMD3(repeating: 1))
+                let dir = direction(yaw: yaw, pitch: pitch)
+                let eYaw = SIMD3<Float>(-cos(yaw), 0, sin(yaw))
+                let ePitch = SIMD3<Float>(sin(yaw) * sin(pitch), cos(pitch), cos(yaw) * sin(pitch))
+                let ry = k * extRadius * dYaw * max(cos(pitch), sin(dPitch / 2)) * s
+                let rp = k * extRadius * dPitch * s
+                let rotation = simd_quatf(simd_float3x3(columns: (eYaw, ePitch, dir)))
+                points.append(EncodedSplatPoint(position: dir * extRadius * s, colorSH0: (color - 0.5) / shC0,
+                                                opacity: 0.98, scale: SIMD3(ry, rp, rp * 0.3), rotation: rotation))
+                cells += 1
+            }
+        }
+        return (points, cells)
+    }
+
+    /// Ambiente "Auto" dalla mappa di Depth Anything: cielo (disparità quasi nulla collegata al bordo alto)
+    /// ≥ 5% e ciò che confina col cielo lontano (disparità normalizzata mediana < 0,05) -> Paesaggio;
+    /// solo cielo -> Esterno; senza cielo -> Interno (tools/landscape_test.py auto_scene).
+    static func autoScene(_ depth: DepthMap) -> (scene: Scene, sky: Float, horizon: Float) {
+        let (lo, hi) = disparityBounds(depth)
+        let w = depth.width, h = depth.height
+        let t = depth.values.map { v -> Float in
+            let d = v.isFinite ? v : lo
+            return min(max((d - lo) / (hi - lo), 0), 1)
+        }
+        let sky = skyMask(t, width: w, height: h)
+        let skyFraction = Float(sky.reduce(0) { $0 + ($1 ? 1 : 0) }) / Float(max(w * h, 1))
+        var border: [Float] = []
+        for y in 0..<h {
+            for x in 0..<w where !sky[y * w + x] {
+                let p = y * w + x
+                if (x > 0 && sky[p - 1]) || (x < w - 1 && sky[p + 1]) || (y > 0 && sky[p - w]) || (y < h - 1 && sky[p + w]) {
+                    border.append(t[p])
+                }
+            }
+        }
+        border.sort()
+        let horizon = border.isEmpty ? 1 : border[border.count / 2]
+        if skyFraction >= autoSky && horizon < autoHorizon { return (.landscape, skyFraction, horizon) }
+        if skyFraction >= autoSky { return (.outdoor, skyFraction, horizon) }
+        return (.indoor, skyFraction, horizon)
     }
 }

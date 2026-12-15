@@ -43,7 +43,7 @@ vertex FragmentIn singleStageSplatVertexShader(uint vertexID [[vertex_id]],
 
     return splatVertex(splat, uniforms, vertexID % 4,
                        chunk.shCoefficients, chunk.shDegree,
-                       idx.splatIndex);
+                       idx.splatIndex, chunk.layerFlags);
 }
 
 fragment half4 singleStageSplatFragmentShader(FragmentIn in [[stage_in]]) {

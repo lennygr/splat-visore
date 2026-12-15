@@ -1,7 +1,9 @@
 import Foundation
+import ImageIO
 import Metal
 import MetalSplatter
 import simd
+import UIKit
 
 /// Scena salvata: gli splat già convertiti, per riaprirli senza rifare la ricostruzione.
 struct SavedScene: Codable, Identifiable, Hashable {
@@ -19,8 +21,39 @@ struct SavedScene: Codable, Identifiable, Hashable {
     var isWorld: Bool? = nil
     /// v15: la foto ha i dati per "Crea mondo" (profondità, focale, pavimento).
     var hasBasis: Bool? = nil
-    /// v15: "Ambiente" della foto (indoor/mixed/outdoor).
+    /// v15: "Ambiente" della foto (indoor/mixed/outdoor; v16 anche landscape).
     var sceneKind: String? = nil
+    /// v16: splat dello strato lontano, in fondo al file (sola rotazione, niente nebbia).
+    var farCount: Int? = nil
+    /// v16: splat generati da "Crea mondo", subito prima dello strato lontano (nebbia a distanza).
+    var generatedCount: Int? = nil
+    /// v16: tipo per i filtri ("photo", "world", "capture", "import"); nil = scena precedente.
+    var source: String? = nil
+
+    enum Kind: String, CaseIterable {
+        case photo, world, capture, imported = "import"
+
+        var label: String {
+            switch self {
+            case .photo: return "Foto 3D"
+            case .world: return "Mondo"
+            case .capture: return "Cattura"
+            case .imported: return "Importata"
+            }
+        }
+    }
+
+    /// Tipo della scena; per quelle precedenti alla v16 si deduce dai dati salvati e dal nome.
+    var kind: Kind {
+        if let source, let kind = Kind(rawValue: source) { return kind }
+        if isWorld == true { return .world }
+        if hasBasis == true || name.hasPrefix("Foto 3D") || name.hasPrefix("Scena ") { return .photo }
+        if name.hasPrefix("Ambiente") { return .capture }
+        return .imported
+    }
+
+    /// "Crea mondo" possibile: foto 3D con i dati della foto (v15 e successive).
+    var canMakeWorld: Bool { hasBasis == true }
 }
 
 /// Dati della foto per "Crea mondo", salvati accanto alla scena.
@@ -46,6 +79,7 @@ enum SceneStore {
     private static func zoneURL(_ id: UUID) -> URL { folder.appendingPathComponent("\(id.uuidString).zone") }
     private static func basisURL(_ id: UUID) -> URL { folder.appendingPathComponent("\(id.uuidString).basis") }
     private static func depthURL(_ id: UUID) -> URL { folder.appendingPathComponent("\(id.uuidString).depth") }
+    static func thumbnailURL(_ id: UUID) -> URL { folder.appendingPathComponent("\(id.uuidString).jpg") }
 
     static func list() -> [SavedScene] {
         let files = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? []
@@ -72,17 +106,78 @@ enum SceneStore {
     }
 
     static func load(_ meta: SavedScene, device: MTLDevice) throws -> MetalBuffer<EncodedSplatPoint> {
+        try loadLayers(meta, device: device).known
+    }
+
+    /// v16: i tre strati del file: splat noti (foto), generati (Crea mondo), lontani (in fondo).
+    struct Layers {
+        var known: MetalBuffer<EncodedSplatPoint>
+        var generated: MetalBuffer<EncodedSplatPoint>?
+        var far: MetalBuffer<EncodedSplatPoint>?
+    }
+
+    static func loadLayers(_ meta: SavedScene, device: MTLDevice) throws -> Layers {
         let data = try Data(contentsOf: dataURL(meta.id), options: .mappedIfSafe)
         let stride = MemoryLayout<EncodedSplatPoint>.stride
         let count = data.count / stride
-        let buffer = try MetalBuffer<EncodedSplatPoint>(device: device, capacity: max(1, count))
-        data.withUnsafeBytes { raw in
-            if let base = raw.baseAddress {
-                UnsafeMutableRawPointer(buffer.values).copyMemory(from: base, byteCount: count * stride)
+        let far = min(max(meta.farCount ?? 0, 0), count)
+        let generated = min(max(meta.generatedCount ?? 0, 0), count - far)
+        let known = count - far - generated
+        func buffer(_ start: Int, _ n: Int) throws -> MetalBuffer<EncodedSplatPoint> {
+            let buffer = try MetalBuffer<EncodedSplatPoint>(device: device, capacity: max(1, n))
+            data.withUnsafeBytes { raw in
+                if let base = raw.baseAddress, n > 0 {
+                    UnsafeMutableRawPointer(buffer.values).copyMemory(from: base + start * stride, byteCount: n * stride)
+                }
             }
+            buffer.count = n
+            return buffer
         }
-        buffer.count = count
-        return buffer
+        return Layers(known: try buffer(0, known),
+                      generated: generated > 0 ? try buffer(known, generated) : nil,
+                      far: far > 0 ? try buffer(known + generated, far) : nil)
+    }
+
+    /// Salva strato noto e (facoltativo) strato lontano in fondo al file.
+    static func save(known: MetalBuffer<EncodedSplatPoint>, far: MetalBuffer<EncodedSplatPoint>?, meta: SavedScene) throws {
+        var data = Data(bytes: UnsafeRawPointer(known.values), count: known.count * MemoryLayout<EncodedSplatPoint>.stride)
+        if let far, far.count > 0 {
+            data.append(Data(bytes: UnsafeRawPointer(far.values), count: far.count * MemoryLayout<EncodedSplatPoint>.stride))
+        }
+        try data.write(to: dataURL(meta.id), options: .atomic)
+        try JSONEncoder().encode(meta).write(to: metaURL(meta.id), options: .atomic)
+    }
+
+    /// Aggiorna solo i metadati (es. rinomina, colore di nebbia calcolato all'apertura).
+    static func update(_ meta: SavedScene) {
+        try? JSONEncoder().encode(meta).write(to: metaURL(meta.id), options: .atomic)
+    }
+
+    // MARK: - Miniature
+
+    /// Miniatura JPEG (lato lungo 480 px).
+    static func saveThumbnail(_ image: CGImage, for id: UUID) {
+        let long = max(image.width, image.height)
+        let scale = min(1, 480 / Double(max(long, 1)))
+        let w = max(1, Int(Double(image.width) * scale)), h = max(1, Int(Double(image.height) * scale))
+        guard let context = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
+                                      space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                      bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue) else { return }
+        context.interpolationQuality = .high
+        context.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
+        guard let small = context.makeImage(),
+              let destination = CGImageDestinationCreateWithURL(thumbnailURL(id) as CFURL, "public.jpeg" as CFString, 1, nil)
+        else { return }
+        CGImageDestinationAddImage(destination, small, [kCGImageDestinationLossyCompressionQuality: 0.8] as CFDictionary)
+        CGImageDestinationFinalize(destination)
+    }
+
+    static func thumbnail(_ id: UUID) -> UIImage? {
+        UIImage(contentsOfFile: thumbnailURL(id).path)
+    }
+
+    static func hasThumbnail(_ id: UUID) -> Bool {
+        FileManager.default.fileExists(atPath: thumbnailURL(id).path)
     }
 
     /// Splat della scena come array (senza Metal), per "Crea mondo".
@@ -126,7 +221,8 @@ enum SceneStore {
     }
 
     static func delete(_ meta: SavedScene) {
-        for url in [dataURL(meta.id), metaURL(meta.id), zoneURL(meta.id), basisURL(meta.id), depthURL(meta.id)] {
+        for url in [dataURL(meta.id), metaURL(meta.id), zoneURL(meta.id), basisURL(meta.id), depthURL(meta.id),
+                    thumbnailURL(meta.id)] {
             try? FileManager.default.removeItem(at: url)
         }
     }

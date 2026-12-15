@@ -34,6 +34,13 @@ public struct SplatChunk: @unchecked Sendable {
     /// Number of splats in this chunk
     public var splatCount: Int { splats.count }
 
+    // [SplatVisore] Strato del chunk, letto dallo shader (ChunkInfo.layerFlags):
+    // `farLayer` = disegnato con la sola rotazione della vista (nessuna parallasse), senza nebbia
+    // né taglio a distanza; `generatedLayer` = splat inventati, i soli con la nebbia a distanza.
+    public static let farLayer: UInt8 = 1
+    public static let generatedLayer: UInt8 = 2
+    public var layerFlags: UInt8 = 0
+
     /// Creates a new splat chunk with spherical harmonics support.
     /// - Parameters:
     ///   - splats: The Metal buffer containing splat data (with raw SH0 in color field)

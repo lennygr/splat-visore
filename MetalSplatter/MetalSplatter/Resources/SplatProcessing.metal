@@ -150,10 +150,18 @@ FragmentIn splatVertex(Splat splat,
                        uint relativeVertexIndex,
                        device const half* shCoefficients,
                        SHDegree shDegree,
-                       uint splatIndex) {
+                       uint splatIndex,
+                       uint8_t layerFlags) {
     FragmentIn out;
 
-    float4 viewPosition4 = uniforms.viewMatrix * float4(splat.position, 1);
+    // [SplatVisore] Strato lontano: sola rotazione (la traslazione della testa e degli occhi non conta).
+    const bool farLayer = (layerFlags & 1) != 0;
+    float4x4 viewMatrix = uniforms.viewMatrix;
+    if (farLayer) {
+        viewMatrix[3] = float4(0, 0, 0, 1);
+    }
+
+    float4 viewPosition4 = viewMatrix * float4(splat.position, 1);
     float3 viewPosition3 = viewPosition4.xyz;
 
     // Early cull: skip splats behind or at the camera plane
@@ -165,7 +173,7 @@ FragmentIn splatVertex(Splat splat,
 
     // [SplatVisore] Splat lontani non disegnati quando il frame rate scende (cullDistance > 0).
     float viewDistance = length(viewPosition3);
-    if (uniforms.cullDistance > 0 && viewDistance > uniforms.cullDistance) {
+    if (!farLayer && uniforms.cullDistance > 0 && viewDistance > uniforms.cullDistance) {
         out.position = float4(1, 1, 0, 1);
         return out;
     }
@@ -181,7 +189,7 @@ FragmentIn splatVertex(Splat splat,
     }
 
     float3 cov2D = calcCovariance2D(viewPosition3, splat.covA, splat.covB,
-                                    uniforms.viewMatrix,
+                                    viewMatrix,
                                     uniforms.focalX, uniforms.focalY,
                                     uniforms.tanHalfFovX, uniforms.tanHalfFovY);
 
@@ -219,10 +227,11 @@ FragmentIn splatVertex(Splat splat,
 
     // Convert from sRGB to linear to match Metal expectations for shader color output
     half3 linearColor = sRGBToLinear(srgbColor);
-    // [SplatVisore] Nebbia a distanza: mescola verso il colore di nebbia con 1 − exp(−d/D),
-    // più fitta fuori dalla zona percorribile (fogBoost).
-    if (uniforms.fogInvDistance > 0 || uniforms.fogBoost > 0) {
-        float fog = 1 - exp(-viewDistance * uniforms.fogInvDistance);
+    // [SplatVisore] Nebbia a distanza (1 − exp(−d/D)) solo sugli splat generati (layerFlags & 2);
+    // fuori dalla zona percorribile (fogBoost) su tutto tranne lo strato lontano.
+    const float fogInv = (layerFlags & 2) != 0 ? uniforms.fogInvDistance : 0.0f;
+    if (!farLayer && (fogInv > 0 || uniforms.fogBoost > 0)) {
+        float fog = 1 - exp(-viewDistance * fogInv);
         fog = 1 - (1 - fog) * (1 - clamp(uniforms.fogBoost, 0.0f, 1.0f));
         half3 fogColor = half3(uniforms.fogR, uniforms.fogG, uniforms.fogB);
         linearColor = mix(linearColor, fogColor, half(fog));

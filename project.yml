@@ -28,6 +28,8 @@ targets:
     platform: iOS
     sources:
       - path: SplatVisore
+      - path: NOTICE.md          # v16: crediti mostrati in Impostazioni > Licenze
+        buildPhase: resources
     dependencies:
       - package: MetalSplatter
         product: MetalSplatter

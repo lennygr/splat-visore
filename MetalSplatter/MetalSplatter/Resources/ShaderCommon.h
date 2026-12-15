@@ -106,7 +106,8 @@ typedef struct
     uint32_t splatCount;
     SHDegree shDegree;             // Spherical harmonics degree for this chunk
     uint8_t enabled;               // Non-zero = enabled for rendering
-    uint8_t _shPadding[2];         // Padding for alignment
+    uint8_t layerFlags;            // [SplatVisore] 1 = strato lontano (sola rotazione, niente nebbia né taglio), 2 = splat generati (nebbia a distanza)
+    uint8_t _shPadding[1];         // Padding for alignment
 } ChunkInfo;
 
 typedef struct

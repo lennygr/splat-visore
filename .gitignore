@@ -8,3 +8,4 @@ xcodebuild.log
 SplatVisore/Info.plist
 SplatVisore/Models/*.mlpackage
 SplatVisore/Models/*.mlmodelc
+__pycache__/

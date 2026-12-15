@@ -184,6 +184,13 @@ final class MoebiusDownloader: ObservableObject {
         return (attributes[.size] as? NSNumber)?.int64Value
     }
 
+    /// v16: elimina i file scaricati di una variante.
+    func remove(_ variant: MoebiusVariant) {
+        guard downloading != variant else { return }
+        try? FileManager.default.removeItem(at: variant.directory)
+        installed = Set(MoebiusVariant.allCases.filter(\.isInstalled))
+    }
+
     func start(_ variant: MoebiusVariant) {
         guard downloading == nil else { return }
         downloading = variant

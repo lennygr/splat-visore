@@ -87,9 +87,12 @@ struct VRView: UIViewRepresentable {
                 do {
                     let renderer = try await StereoRenderer.make(device: device, view: view,
                                                                  splats: scene.splats,
+                                                                 generated: scene.generated,
+                                                                 far: scene.far,
                                                                  settings: settings,
                                                                  tracker: tracker,
                                                                  fog: scene.fog)
+                    renderer.onSnapshot = scene.onSnapshot
                     self.renderer = renderer
                     view.delegate = renderer
                     renderer.mtkView(view, drawableSizeWillChange: view.drawableSize)

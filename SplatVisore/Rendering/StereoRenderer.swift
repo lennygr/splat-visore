@@ -72,10 +72,15 @@ final class StereoRenderer: NSObject, MTKViewDelegate {
     private var frameInterval: Double = 1.0 / 60
     private var lastAdjust: CFTimeInterval = 0
     private(set) var cullDistance: Float = 0
+    /// v16: miniatura dal primo fotogramma (occhio sinistro), chiamata una volta sul main thread.
+    var onSnapshot: ((CGImage) -> Void)?
+    private var renderedFrames = 0
 
     static func make(device: MTLDevice,
                      view: MTKView,
                      splats: MetalBuffer<EncodedSplatPoint>,
+                     generated: MetalBuffer<EncodedSplatPoint>? = nil,
+                     far: MetalBuffer<EncodedSplatPoint>? = nil,
                      settings: ViewerSettings,
                      tracker: HeadPoseProvider,
                      fog: Fog? = nil) async throws -> StereoRenderer {
@@ -107,8 +112,19 @@ final class StereoRenderer: NSObject, MTKViewDelegate {
             splatRenderer.fogColor = FogColor.linear(fog.color)
             splatRenderer.fogDistance = (fog.distance ?? 0) * settings.worldScale
         }
-        let chunk = SplatChunk(splats: splats)
-        await splatRenderer.addChunk(chunk)
+        // v16: strati: noti (foto), generati (nebbia a distanza), lontani (sola rotazione, dietro a tutto:
+        // a 300–450 m, oltre lo strato vicino, quindi ordinati per primi).
+        await splatRenderer.addChunk(SplatChunk(splats: splats))
+        if let generated, generated.count > 0 {
+            var chunk = SplatChunk(splats: generated)
+            chunk.layerFlags = SplatChunk.generatedLayer
+            await splatRenderer.addChunk(chunk)
+        }
+        if let far, far.count > 0 {
+            var chunk = SplatChunk(splats: far)
+            chunk.layerFlags = SplatChunk.farLayer
+            await splatRenderer.addChunk(chunk)
+        }
 
         let renderer = try StereoRenderer(device: device, view: view, splatRenderer: splatRenderer,
                                           useAmplification: amplification, settings: settings, tracker: tracker)
@@ -252,6 +268,12 @@ final class StereoRenderer: NSObject, MTKViewDelegate {
         }
 
         if rendered {
+            renderedFrames += 1
+            // Dopo qualche fotogramma (ordinamento degli splat completo) si copia l'occhio sinistro.
+            if renderedFrames == 15, let handler = onSnapshot {
+                onSnapshot = nil
+                encodeSnapshot(commandBuffer: commandBuffer, eyes: eyeTexture, handler: handler)
+            }
             encodeDistortion(commandBuffer: commandBuffer, target: drawable.texture, eyes: eyeTexture)
             commandBuffer.present(drawable)
         }
@@ -294,6 +316,33 @@ final class StereoRenderer: NSObject, MTKViewDelegate {
                                                 projectionMatrix: projection,
                                                 viewMatrix: viewMatrix,
                                                 screenSize: SIMD2(eyeSize, eyeSize))
+    }
+
+    /// Copia l'occhio sinistro (BGRA sRGB) in un buffer condiviso e ne fa un'immagine 4:3 al centro.
+    private func encodeSnapshot(commandBuffer: MTLCommandBuffer, eyes: MTLTexture,
+                                handler: @escaping (CGImage) -> Void) {
+        let size = eyeSize
+        let bytesPerRow = size * 4
+        guard let buffer = device.makeBuffer(length: bytesPerRow * size, options: .storageModeShared),
+              let blit = commandBuffer.makeBlitCommandEncoder() else { return }
+        blit.copy(from: eyes, sourceSlice: 0, sourceLevel: 0,
+                  sourceOrigin: MTLOrigin(x: 0, y: 0, z: 0), sourceSize: MTLSize(width: size, height: size, depth: 1),
+                  to: buffer, destinationOffset: 0, destinationBytesPerRow: bytesPerRow,
+                  destinationBytesPerImage: bytesPerRow * size)
+        blit.endEncoding()
+        commandBuffer.addCompletedHandler { _ in
+            let height = size * 3 / 4
+            let top = (size - height) / 2
+            let data = Data(bytes: buffer.contents() + top * bytesPerRow, count: height * bytesPerRow)
+            guard let provider = CGDataProvider(data: data as CFData),
+                  let image = CGImage(width: size, height: height, bitsPerComponent: 8, bitsPerPixel: 32,
+                                      bytesPerRow: bytesPerRow, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                      bitmapInfo: CGBitmapInfo(rawValue: CGBitmapInfo.byteOrder32Little.rawValue
+                                                               | CGImageAlphaInfo.noneSkipFirst.rawValue),
+                                      provider: provider, decode: nil, shouldInterpolate: true,
+                                      intent: .defaultIntent) else { return }
+            DispatchQueue.main.async { handler(image) }
+        }
     }
 
     private func encodeDistortion(commandBuffer: MTLCommandBuffer, target: MTLTexture, eyes: MTLTexture) {

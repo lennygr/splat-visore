@@ -32,7 +32,8 @@ FragmentIn splatVertex(Splat splat,
                        uint relativeVertexIndex,
                        device const half* shCoefficients,
                        SHDegree shDegree,
-                       uint splatIndex);
+                       uint splatIndex,
+                       uint8_t layerFlags); // [SplatVisore] strato (ChunkInfo.layerFlags)
 
 // MARK: - Fragment Processing
 

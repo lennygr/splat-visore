@@ -1,7 +1,8 @@
 import Foundation
 import Metal
 import MetalSplatter
-import PhotosUI
+import simd
+import SplatIO
 import SwiftUI
 import UIKit
 
@@ -13,6 +14,11 @@ struct LoadedScene: Identifiable {
     /// v15: nebbia (colore dove non c'è niente, distanza nei mondi) e zona percorribile dei mondi.
     var fog: StereoRenderer.Fog? = nil
     var zone: WalkZone? = nil
+    /// v16: splat generati (i soli con la nebbia a distanza) e strato lontano (sola rotazione).
+    var generated: MetalBuffer<EncodedSplatPoint>? = nil
+    var far: MetalBuffer<EncodedSplatPoint>? = nil
+    /// v16: miniatura dal primo fotogramma, per le scene che non ne hanno una.
+    var onSnapshot: ((CGImage) -> Void)? = nil
 }
 
 /// Pausa e annullamento di "Crea mondo", letti dal calcolo in background.
@@ -49,15 +55,116 @@ enum ReconMethod: String, CaseIterable, Identifiable {
     }
 }
 
+/// v16: "Ambiente" scelto nella schermata della foto (chiave "depthScene"; "mixed" della v15 -> Auto).
+enum Ambient: String, CaseIterable, Identifiable {
+    case auto, indoor, outdoor, landscape
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .auto: return "Auto"
+        case .indoor: return "Interno"
+        case .outdoor: return "Esterno"
+        case .landscape: return "Paesaggio"
+        }
+    }
+
+    var hint: String {
+        switch self {
+        case .auto: return "Sceglie da sola guardando cielo e distanze."
+        case .indoor: return "Stanze e spazi chiusi, fino a 6 m."
+        case .outdoor: return "Strade e giardini fino a 50 m; il cielo resta sullo sfondo."
+        case .landscape: return "Montagne e orizzonte: fino a 200 m, il resto resta fermo sullo sfondo."
+        }
+    }
+
+    var scene: DepthSplats.Scene? {
+        switch self {
+        case .auto: return nil
+        case .indoor: return .indoor
+        case .outdoor: return .outdoor
+        case .landscape: return .landscape
+        }
+    }
+}
+
+/// v16: un passo del lavoro mostrato nella schermata di avanzamento.
+struct JobStep: Identifiable {
+    enum State { case pending, running, done }
+    let id: String
+    var name: String
+    var state: State = .pending
+    var started: Date?
+    var seconds: Double?
+    /// "k di N" (viste del mondo, scatti della cattura).
+    var counter: String?
+    /// Frazione nota del passo (viste fatte / totale); nil = dal tempo atteso.
+    var fraction: Double?
+    /// Secondi attesi (ultima misura, o una stima la prima volta).
+    var expected: Double
+}
+
+/// v16: lavoro in corso (foto 3D, mondo, cattura, importazione).
+struct Job {
+    var title: String
+    var subtitle: String
+    var preview: UIImage?
+    var steps: [JobStep]
+    var finished: SavedScene?
+    var error: String?
+    var detail: String = ""
+
+    var isRunning: Bool { finished == nil && error == nil }
+
+    func fraction(now: Date) -> Double {
+        let total = steps.reduce(0) { $0 + max($1.expected, 0.1) }
+        var done = 0.0
+        for step in steps {
+            let weight = max(step.expected, 0.1)
+            switch step.state {
+            case .done: done += weight
+            case .running:
+                if let f = step.fraction {
+                    done += weight * min(max(f, 0), 1)
+                } else if let start = step.started {
+                    done += weight * min(now.timeIntervalSince(start) / weight, 0.95)
+                }
+            case .pending: break
+            }
+        }
+        return finished != nil ? 1 : min(done / max(total, 0.1), 0.99)
+    }
+
+    func remaining(now: Date) -> Double {
+        var left = 0.0
+        for step in steps {
+            switch step.state {
+            case .done: break
+            case .pending: left += step.expected
+            case .running:
+                if let f = step.fraction {
+                    left += step.expected * (1 - min(max(f, 0), 1))
+                } else if let start = step.started {
+                    left += max(step.expected - now.timeIntervalSince(start), 0)
+                } else {
+                    left += step.expected
+                }
+            }
+        }
+        return left
+    }
+}
+
 @MainActor
 final class AppModel: ObservableObject {
-    @Published var status: String = "Scegli una foto spaziale (o normale) dalla libreria."
+    @Published var status: String = ""
     @Published var isWorking = false
-    /// Inizio della fase in corso: la UI mostra i secondi trascorsi.
-    @Published var phaseStart: Date?
     @Published var lastError: String?
     @Published var scenes: [SavedScene] = SceneStore.list()
     @Published var activeScene: LoadedScene?
+    /// v16: lavoro mostrato a schermo intero.
+    @Published var job: Job?
     /// "Crea mondo": avanzamento, lavoro in sospeso, modalità notte.
     @Published var worldProgress: WorldBuilder.Progress?
     @Published var worldPending: WorldBuilder.State? = WorldBuilder.pending()
@@ -66,6 +173,7 @@ final class AppModel: ObservableObject {
     }
     let worldControl = WorldControl()
     private var savedBrightness: CGFloat?
+    private var cancelRequested = false
 
     let device: MTLDevice? = MTLCreateSystemDefaultDevice()
     private var sharp: SharpModel?
@@ -73,188 +181,143 @@ final class AppModel: ObservableObject {
     private var depthModel: DepthModel?
     private var lama: LaMaInpainter?
 
-    /// Scatti della cattura ambiente -> profondità (Depth Anything + LiDAR) -> una sola scena -> visore.
-    func processCapture(_ frames: [CapturedFrame], maxSplats: Int) async {
-        guard let device else { lastError = "Metal non disponibile."; return }
-        isWorking = true
+    private var defaults: UserDefaults { .standard }
+
+    // MARK: - Passi del lavoro
+
+    private func begin(_ title: String, subtitle: String, preview: UIImage?, steps: [(String, String, Double)]) {
+        cancelRequested = false
+        worldControl.cancel = false
         lastError = nil
+        job = Job(title: title, subtitle: subtitle, preview: preview,
+                  steps: steps.map { JobStep(id: $0.0, name: $0.1, expected: expected($0.0, default: $0.2)) })
+        isWorking = true
         UIApplication.shared.isIdleTimerDisabled = true
-        defer {
-            isWorking = false
-            phaseStart = nil
-            UIApplication.shared.isIdleTimerDisabled = false
-        }
-
-        do {
-            if depthModel == nil {
-                setPhase("1/2 Carico il modello di profondità…")
-                depthModel = try? await Task.detached(priority: .userInitiated) {
-                    try DepthModel.load()
-                }.value
-            }
-            let model = depthModel
-            let total = frames.count
-            setPhase("2/2 Unisco \(total) scatti…")
-            let start = Date()
-            let settings = SceneFusion.Settings(maxSplats: maxSplats, worldScale: ViewerSettings().worldScale)
-            let result = try await Task.detached(priority: .userInitiated) {
-                try SceneFusion.fuse(frames: frames, depthModel: model, settings: settings, device: device) { done in
-                    Task { @MainActor [weak self] in
-                        self?.status = "2/2 Unisco gli scatti: \(done)/\(total)…"
-                    }
-                }
-            }.value
-            let seconds = Date().timeIntervalSince(start)
-
-            let formatter = DateFormatter()
-            formatter.dateStyle = .short
-            formatter.timeStyle = .short
-            let meta = SavedScene(id: UUID(),
-                                  name: "Ambiente \(formatter.string(from: Date()))",
-                                  date: Date(),
-                                  splatCount: result.buffer.count,
-                                  isSpatial: false,
-                                  baselineMeters: nil)
-            try SceneStore.save(result.buffer, meta: meta)
-            scenes = SceneStore.list()
-
-            status = String(format: "Ambiente pronto in %.0f s: %ld splat da %ld scatti su %ld%@.",
-                            seconds, result.buffer.count, result.usedFrames, total,
-                            model == nil ? " (solo LiDAR)" : "")
-            activeScene = LoadedScene(name: meta.name, splats: result.buffer)
-        } catch {
-            lastError = error.localizedDescription
-            status = "Cattura non elaborata."
-        }
     }
 
-    /// Foto -> Depth Anything -> una gaussiana per pixel -> salvataggio -> visore.
-    func processDepth(_ item: PhotosPickerItem, scene: DepthSplats.Scene,
-                      maxTravel: Double = 0.5, highlightFill: Bool = false,
-                      fillSettings: FillModels.Settings = FillModels.Settings()) async {
-        guard let device else { lastError = "Metal non disponibile."; return }
-        isWorking = true
-        lastError = nil
-        UIApplication.shared.isIdleTimerDisabled = true
-        defer {
-            isWorking = false
-            phaseStart = nil
-            UIApplication.shared.isIdleTimerDisabled = false
-        }
-
-        do {
-            setPhase("Carico la foto…")
-            guard let data = try await item.loadTransferable(type: Data.self) else {
-                throw SpatialPhotoError.cannotOpen
-            }
-            let photo = try await Task.detached(priority: .userInitiated) {
-                try SpatialPhotoLoader.load(data: data)
-            }.value
-
-            if depthModel == nil {
-                setPhase("1/2 Carico il modello di profondità…")
-                depthModel = try await Task.detached(priority: .userInitiated) {
-                    try DepthModel.load()
-                }.value
-            }
-            guard depthModel != nil else { throw DepthModel.DepthError.missing }
-            // LaMa e Moebius sono facoltativi: se mancano o non si caricano, lo sfondo usa il colore
-            // allungato. I modelli passano a FillModels (che libera Depth Anything e LaMa prima di
-            // Moebius) e tornano qui alla fine, se ancora caricati.
-            let fill = FillModels(settings: fillSettings, depth: depthModel, lama: lama)
-            self.depthModel = nil
-            lama = nil
-
-            setPhase("2/2 Calcolo la profondità, lo sfondo nascosto e la scena…")
-            let start = Date()
-            let settings = DepthSplats.Settings(scene: scene, worldScale: ViewerSettings().worldScale,
-                                                maxTravel: Float(maxTravel), highlightFill: highlightFill)
-            let (output, stereo) = try await Task.detached(priority: .userInitiated) {
-                // Nessun riferimento a Depth Anything resta qui: FillModels può liberarlo prima di Moebius.
-                let depth: DepthMap = try {
-                    guard let model = fill.useDepth() else { throw DepthModel.DepthError.missing }
-                    return try model.predict(photo.image)
-                }()
-                let stereo = photo.isSpatial ? StereoDepth.fit(photo: photo, disparity: depth) : nil
-                let output = try DepthSplats.makeSplatBuffer(image: photo.image,
-                                                             focalLengthPixels: photo.focalLengthPixels,
-                                                             depth: depth,
-                                                             settings: settings,
-                                                             metric: stereo,
-                                                             fill: fill,
-                                                             device: device)
-                return (output, stereo)
-            }.value
-            self.depthModel = fill.depth
-            lama = fill.lama
-            let buffer = output.buffer
-            let seconds = Date().timeIntervalSince(start)
-
-            let formatter = DateFormatter()
-            formatter.dateStyle = .short
-            formatter.timeStyle = .short
-            let basis = output.basis
-            let meta = SavedScene(id: UUID(),
-                                  name: "Foto 3D \(formatter.string(from: Date()))",
-                                  date: Date(),
-                                  splatCount: buffer.count,
-                                  isSpatial: photo.isSpatial,
-                                  baselineMeters: photo.baselineMeters,
-                                  fogColor: [basis.fogColor.x, basis.fogColor.y, basis.fogColor.z],
-                                  fogDistance: nil,
-                                  isWorld: false,
-                                  hasBasis: true,
-                                  sceneKind: scene.rawValue)
-            try SceneStore.save(buffer, meta: meta)
-            try? SceneStore.saveBasis(basis, for: meta.id)
-            scenes = SceneStore.list()
-
-            let depthSource: String
-            if stereo != nil {
-                depthSource = "metri dalla coppia stereo"
-            } else if photo.isSpatial {
-                depthSource = "stereo non affidabile, ambiente \(scene.label)"
-            } else {
-                depthSource = "ambiente \(scene.label)"
-            }
-            // Diagnostica del riempimento dietro gli oggetti (l'utente non può fare debug).
-            let t = output.timings
-            let floorText = basis.floor.map { String(format: "pavimento trovato (camera a %.2f m)", $0.d) }
-                ?? "pavimento non trovato"
-            let gridText = String(format: "Griglia %ld×%ld, scartati a pelle %ld (%.1f%%), %@, dischi stesi sul pavimento %ld. ",
-                                  basis.width, basis.height, output.skinCount,
-                                  100 * Double(output.skinCount) / Double(max(1, basis.width * basis.height)),
-                                  floorText, output.floorCount)
-            status = gridText + String(format: "Fatto in %.1f s: %ld splat (%@). %@ Strati: %ld, nascosti: %ld splat (%@%@). Fasi: bordi %.1f s, profondità liscia %.1f s, splat %.1f s.",
-                            seconds, buffer.count, depthSource, Self.fillSummary(fill, output: output),
-                            output.layerSplats.count, output.background,
-                            output.layerSplats.map(String.init).joined(separator: " + "),
-                            output.hiddenStep > 1 ? ", passo 2×2" : "",
-                            t.rings, t.depth, t.splats)
-            activeScene = LoadedScene(name: meta.name, splats: buffer,
-                                      fog: StereoRenderer.Fog(color: basis.fogColor, distance: nil))
-        } catch {
-            lastError = error.localizedDescription
-            status = "Errore durante: \(status)"
-        }
+    private func expected(_ id: String, default value: Double) -> Double {
+        let last = defaults.double(forKey: "job.\(id)")
+        return last > 0 ? last : value
     }
 
-    // MARK: - Crea mondo
-
-    /// Zona e viste per la foto scelta (per mostrare la stima del tempo prima di iniziare).
-    func planWorld(_ scene: SavedScene, viewStep: Double, highlight: Bool,
-                   variant: MoebiusVariant) -> WorldBuilder.State? {
-        var settings = WorldBuilder.Settings()
-        settings.viewStep = Float(viewStep)
-        settings.highlight = highlight
-        settings.variant = variant.rawValue
-        settings.worldScale = ViewerSettings().worldScale
-        do {
-            return try WorldBuilder.prepare(source: scene, settings: settings)
-        } catch {
-            lastError = error.localizedDescription
-            return nil
+    /// Chiude il passo in corso (salvando la durata) e avvia `id`.
+    private func step(_ id: String) {
+        guard var job else { return }
+        let now = Date()
+        for k in job.steps.indices where job.steps[k].state == .running {
+            job.steps[k].state = .done
+            job.steps[k].counter = nil
+            if let start = job.steps[k].started {
+                let seconds = now.timeIntervalSince(start)
+                job.steps[k].seconds = seconds
+                if job.steps[k].fraction == nil { defaults.set(seconds, forKey: "job.\(job.steps[k].id)") }
+            }
         }
+        if let k = job.steps.firstIndex(where: { $0.id == id }) {
+            job.steps[k].state = .running
+            job.steps[k].started = now
+        }
+        self.job = job
+    }
+
+    private func updateStep(_ id: String, counter: String?, fraction: Double?, expected: Double? = nil) {
+        guard var job, let k = job.steps.firstIndex(where: { $0.id == id }) else { return }
+        job.steps[k].counter = counter
+        job.steps[k].fraction = fraction
+        if let expected { job.steps[k].expected = expected }
+        self.job = job
+    }
+
+    private func finishJob(_ scene: SavedScene?, detail: String) {
+        step("")
+        if var current = job {
+            for k in current.steps.indices where current.steps[k].state != .done { current.steps[k].state = .done }
+            job = current
+        }
+        job?.finished = scene
+        job?.detail = detail
+        status = detail
+        endWork()
+    }
+
+    private func failJob(_ error: Error) {
+        let text = error.localizedDescription
+        job?.error = text
+        lastError = text
+        endWork()
+    }
+
+    private func endWork() {
+        isWorking = false
+        nightMode = false
+        worldProgress = nil
+        UIApplication.shared.isIdleTimerDisabled = false
+        scenes = SceneStore.list()
+        worldPending = WorldBuilder.pending()
+    }
+
+    /// Annulla: la foto 3D viene scartata; "Crea mondo" salva il mondo parziale.
+    func cancelJob() {
+        cancelRequested = true
+        worldControl.cancel = true
+        if job?.isRunning == false { job = nil }
+    }
+
+    func closeJob() {
+        guard job?.isRunning != true else { return }
+        job = nil
+    }
+
+    private struct Cancelled: LocalizedError {
+        var errorDescription: String? { "Annullato." }
+    }
+
+    // MARK: - Impostazioni salvate (chiavi della v15)
+
+    private var fillSettings: FillModels.Settings {
+        var fill = FillModels.Settings()
+        let variant = MoebiusVariant(rawValue: defaults.string(forKey: "moebiusVariant") ?? "") ?? .ftPlaces2
+        let method = FillMethod(rawValue: defaults.string(forKey: "fillMethod") ?? "") ?? .auto
+        fill.variant = variant
+        fill.method = method.resolved(variant: variant)
+        let crops = defaults.integer(forKey: "moebiusCrops")
+        fill.moebiusCrops = crops > 0 ? crops : 4
+        fill.depthMode = FillDepthMode(rawValue: defaults.string(forKey: "fillDepthMode") ?? "") ?? .estimated
+        return fill
+    }
+
+    private var maxTravel: Double {
+        let v = defaults.double(forKey: "maxTravel")
+        return v > 0 ? v : 0.5
+    }
+
+    private var highlightFill: Bool { defaults.bool(forKey: "highlightFill") }
+
+    private var worldStep: Double {
+        let v = defaults.double(forKey: "worldStep")
+        return v > 0 ? v : 0.75
+    }
+
+    private var keepFraction: Double {
+        let v = defaults.double(forKey: "keepFraction")
+        return v > 0 ? v : 0.5
+    }
+
+    private var useSharp: Bool { defaults.string(forKey: "method") == ReconMethod.sharp.rawValue }
+
+    private static func dateName(_ prefix: String) -> String {
+        let formatter = DateFormatter()
+        formatter.dateStyle = .short
+        formatter.timeStyle = .short
+        return "\(prefix) \(formatter.string(from: Date()))"
+    }
+
+    // MARK: - Stime
+
+    /// Secondi attesi per una foto 3D (somma dei passi dell'ultima volta; 45 s la prima volta).
+    func photoEstimate() -> Double {
+        expected("load", default: 1) + expected("model", default: 3) + expected("depth", default: 2)
+            + expected("layers", default: 25) + expected("splats", default: 10) + expected("save", default: 2)
     }
 
     /// Stima del tempo (secondi) per `views` viste, dall'ultima misura (15 s/vista la prima volta).
@@ -263,50 +326,267 @@ final class AppModel: ObservableObject {
         return Double(views) * (perView > 0 ? perView : 15)
     }
 
-    /// Avvia (o riprende) "Crea mondo". Lavora con l'app aperta e lo schermo acceso; se l'app va in
-    /// background si mette in pausa (`worldControl.pause`) e al ritorno riprende da dove era.
-    func runWorld(_ state: WorldBuilder.State, isNew: Bool) async {
+    // MARK: - Foto 3D e Mondo dalla foto
+
+    /// Foto -> profondità -> splat (strato vicino, strati nascosti, strato lontano) -> salvataggio.
+    /// Con `makeWorld` prosegue subito con "Crea mondo" nello stesso avanzamento.
+    func createFromPhoto(_ photo: SpatialPhoto, ambient: Ambient, makeWorld: Bool) async {
+        guard let device, !isWorking else { return }
+        let preview = UIImage(cgImage: photo.image)
+        let name = Self.dateName("Foto 3D")
+        var steps: [(String, String, Double)] = [("load", "Preparo la foto", 1), ("model", "Carico il modello di profondità", 3),
+                                                 ("depth", "Calcolo la profondità", 2),
+                                                 ("layers", "Ricostruisco dietro gli oggetti", 25),
+                                                 ("splats", "Creo gli splat e lo sfondo lontano", 10),
+                                                 ("save", "Salvo la foto 3D", 2)]
+        if makeWorld {
+            steps += [("plan", "Preparo la zona percorribile", 2), ("views", "Riempio le viste del mondo", 30 * 15),
+                      ("worldSave", "Salvo il mondo", 5)]
+        }
+        begin(makeWorld ? "Creo il mondo" : "Creo la foto 3D", subtitle: "\(name) · \(ambient.label)",
+              preview: preview, steps: steps)
+
+        if useSharp && !makeWorld {
+            await sharpPhoto(photo, name: name, device: device)
+            return
+        }
+        do {
+            step("load")
+            step("model")
+            if depthModel == nil {
+                depthModel = try await Task.detached(priority: .userInitiated) { try DepthModel.load() }.value
+            }
+            guard let model = depthModel else { throw DepthModel.DepthError.missing }
+            step("depth")
+            let depth = try await Task.detached(priority: .userInitiated) { try model.predict(photo.image) }.value
+            if cancelRequested { throw Cancelled() }
+
+            // Ambiente: scelto o "Auto" (cielo e distanze).
+            var scene = ambient.scene ?? .indoor
+            var ambientText = ambient.label
+            if ambient == .auto {
+                let auto = DepthSplats.autoScene(depth)
+                scene = auto.scene
+                ambientText = "Auto: \(scene.label)"
+            }
+            job?.subtitle = "\(name) · \(ambientText)"
+
+            // LaMa e Moebius sono facoltativi; i modelli passano a FillModels (che libera Depth Anything
+            // e LaMa prima di Moebius) e tornano qui alla fine, se ancora caricati.
+            let fill = FillModels(settings: fillSettings, depth: depthModel, lama: lama)
+            depthModel = nil
+            lama = nil
+            step("layers")
+            let start = Date()
+            let settings = DepthSplats.Settings(scene: scene, worldScale: ViewerSettings().worldScale,
+                                                maxTravel: Float(maxTravel), highlightFill: highlightFill)
+            let (output, stereo) = try await Task.detached(priority: .userInitiated) { [weak self] in
+                let stereo = photo.isSpatial ? StereoDepth.fit(photo: photo, disparity: depth) : nil
+                let output = try DepthSplats.makeSplatBuffer(image: photo.image,
+                                                             focalLengthPixels: photo.focalLengthPixels,
+                                                             depth: depth, settings: settings, metric: stereo,
+                                                             fill: fill, device: device) { phase in
+                    if phase == .splats { Task { @MainActor in self?.step("splats") } }
+                }
+                return (output, stereo)
+            }.value
+            depthModel = fill.depth
+            lama = fill.lama
+            if cancelRequested { throw Cancelled() }
+            let seconds = Date().timeIntervalSince(start)
+
+            step("save")
+            let basis = output.basis
+            let meta = SavedScene(id: UUID(), name: name, date: Date(), splatCount: output.buffer.count + (output.far?.count ?? 0),
+                                  isSpatial: photo.isSpatial, baselineMeters: photo.baselineMeters,
+                                  fogColor: [basis.fogColor.x, basis.fogColor.y, basis.fogColor.z],
+                                  fogDistance: nil, isWorld: false, hasBasis: true, sceneKind: scene.rawValue,
+                                  farCount: output.far?.count ?? 0, generatedCount: 0,
+                                  source: SavedScene.Kind.photo.rawValue)
+            try SceneStore.save(known: output.buffer, far: output.far, meta: meta)
+            try? SceneStore.saveBasis(basis, for: meta.id)
+            SceneStore.saveThumbnail(photo.image, for: meta.id)
+            let detail = photoSummary(output: output, fill: fill, stereo: stereo != nil, photo: photo,
+                                      scene: scene, ambientText: ambientText, seconds: seconds)
+            if makeWorld {
+                status = detail
+                scenes = SceneStore.list()
+                try await worldStage(from: meta)
+            } else {
+                finishJob(meta, detail: detail)
+            }
+        } catch is Cancelled {
+            job = nil
+            endWork()
+        } catch {
+            failJob(error)
+        }
+    }
+
+    private func photoSummary(output: DepthSplats.Output, fill: FillModels, stereo: Bool, photo: SpatialPhoto,
+                              scene: DepthSplats.Scene, ambientText: String, seconds: Double) -> String {
+        let basis = output.basis
+        let depthSource: String
+        if stereo {
+            depthSource = "metri dalla coppia stereo"
+        } else if photo.isSpatial {
+            depthSource = "stereo non affidabile, ambiente \(ambientText)"
+        } else {
+            depthSource = "ambiente \(ambientText)"
+        }
+        let t = output.timings
+        let floorText = basis.floor.map { String(format: "pavimento trovato (camera a %.2f m)", $0.d) }
+            ?? "pavimento non trovato"
+        var text = String(format: "Griglia %ld×%ld, scartati sui salti %ld (%.1f%%), %@, dischi stesi sul pavimento %ld, sul piano tangente %ld. ",
+                          basis.width, basis.height, output.skinCount,
+                          100 * Double(output.skinCount) / Double(max(1, basis.width * basis.height)),
+                          floorText, output.floorCount, output.tangentCount)
+        if output.farPixels > 0 {
+            text += String(format: "Strato lontano: %ld pixel (cielo %ld) + %ld celle oltre i bordi. ",
+                           output.farPixels, output.skyPixels, output.extensionCells)
+        }
+        text += String(format: "Fatto in %.1f s: %ld splat (%@). %@ Strati: %ld, nascosti: %ld splat (%@%@). Fasi: bordi %.1f s, profondità liscia %.1f s, splat %.1f s.",
+                       seconds, output.buffer.count + (output.far?.count ?? 0), depthSource, Self.fillSummary(fill, output: output),
+                       output.layerSplats.count, output.background,
+                       output.layerSplats.map(String.init).joined(separator: " + "),
+                       output.hiddenStep > 1 ? ", passo 2×2" : "", t.rings, t.depth, t.splats)
+        return text
+    }
+
+    /// SHARP (solo ricerca): foto -> SHARP -> splat -> salvataggio. Niente "Crea mondo".
+    private func sharpPhoto(_ photo: SpatialPhoto, name: String, device: MTLDevice) async {
+        let raw = defaults.string(forKey: "compute") ?? ""
+        let compute = ComputeChoice(rawValue: raw) ?? .cpuOnly
+        do {
+            step("model")
+            if sharp == nil || sharpCompute != compute {
+                sharp = nil
+                sharpCompute = nil
+                let url = try await SharpModel.compiledModelURL()
+                sharp = try await SharpModel.load(from: url, compute: compute)
+                sharpCompute = compute
+            }
+            guard let model = sharp else { throw SharpError.modelMissing }
+            step("layers")
+            let start = Date()
+            let settings = GaussianConversion.Settings(keepFraction: Float(keepFraction),
+                                                       worldScale: ViewerSettings().worldScale)
+            let buffer = try await Task.detached(priority: .userInitiated) {
+                let output = try model.predict(image: photo.image, focalLengthPixels: photo.focalLengthPixels)
+                return try GaussianConversion.makeSplatBuffer(from: output, imageWidth: photo.image.width,
+                                                              imageHeight: photo.image.height,
+                                                              focalLengthPixels: photo.focalLengthPixels,
+                                                              settings: settings, device: device)
+            }.value
+            if cancelRequested { throw Cancelled() }
+            step("save")
+            let fog = Self.fogColor(of: buffer)
+            let meta = SavedScene(id: UUID(), name: name, date: Date(), splatCount: buffer.count,
+                                  isSpatial: photo.isSpatial, baselineMeters: photo.baselineMeters,
+                                  fogColor: [fog.x, fog.y, fog.z], source: SavedScene.Kind.photo.rawValue)
+            try SceneStore.save(buffer, meta: meta)
+            SceneStore.saveThumbnail(photo.image, for: meta.id)
+            finishJob(meta, detail: String(format: "SHARP (%@) in %.0f s: %ld splat.", compute.label,
+                                           Date().timeIntervalSince(start), buffer.count))
+        } catch is Cancelled {
+            job = nil
+            endWork()
+        } catch {
+            failJob(error)
+        }
+    }
+
+    // MARK: - Crea mondo
+
+    /// Zona e viste per la foto scelta (per mostrare la stima del tempo prima di iniziare).
+    func planWorld(_ scene: SavedScene) -> WorldBuilder.State? {
+        do {
+            return try WorldBuilder.prepare(source: scene, settings: worldSettings())
+        } catch {
+            lastError = error.localizedDescription
+            return nil
+        }
+    }
+
+    private func worldSettings() -> WorldBuilder.Settings {
+        var settings = WorldBuilder.Settings()
+        settings.viewStep = Float(worldStep)
+        settings.highlight = highlightFill
+        settings.variant = (MoebiusVariant(rawValue: defaults.string(forKey: "moebiusVariant") ?? "") ?? .ftPlaces2).rawValue
+        settings.worldScale = ViewerSettings().worldScale
+        return settings
+    }
+
+    /// "Crea mondo da questa": avanzamento a schermo intero.
+    func createWorld(from scene: SavedScene) async {
         guard !isWorking else { return }
-        isWorking = true
-        lastError = nil
-        UIApplication.shared.isIdleTimerDisabled = true
+        let kind = DepthSplats.Scene(rawValue: scene.sceneKind ?? "") ?? .mixed
+        begin("Creo il mondo", subtitle: "\(scene.name) · \(kind.label)",
+              preview: SceneStore.thumbnail(scene.id),
+              steps: [("plan", "Preparo la zona percorribile", 2), ("views", "Riempio le viste del mondo", 30 * 15),
+                      ("worldSave", "Salvo il mondo", 5)])
+        do {
+            try await worldStage(from: scene)
+        } catch {
+            failJob(error)
+        }
+    }
+
+    /// Riprende il mondo in sospeso.
+    func resumeWorld() async {
+        guard !isWorking, let pending = worldPending else { return }
+        begin("Creo il mondo", subtitle: "\(pending.sourceName) · vista \(pending.next + 1) di \(pending.views.count)",
+              preview: SceneStore.thumbnail(pending.sourceID),
+              steps: [("views", "Riempio le viste del mondo", Self.worldEstimate(views: pending.views.count - pending.next)),
+                      ("worldSave", "Salvo il mondo", 5)])
+        do {
+            try await runWorld(pending, isNew: false)
+        } catch {
+            failJob(error)
+        }
+    }
+
+    private func worldStage(from scene: SavedScene) async throws {
+        step("plan")
+        let settings = worldSettings()
+        let state = try await Task.detached(priority: .userInitiated) {
+            try WorldBuilder.prepare(source: scene, settings: settings)
+        }.value
+        if cancelRequested { throw Cancelled() }
+        try await runWorld(state, isNew: true)
+    }
+
+    /// Lavora con l'app aperta e lo schermo acceso; se l'app va in background si mette in pausa
+    /// (`worldControl.pause`) e al ritorno riprende da dove era.
+    private func runWorld(_ state: WorldBuilder.State, isNew: Bool) async throws {
         // Memoria: niente modelli della foto mentre lavorano Moebius e Depth Anything.
         depthModel = nil
         lama = nil
         sharp = nil
         if isNew { WorldBuilder.start(state) }
         worldPending = state
-        worldControl.cancel = false
-        setPhase("Crea mondo: carico la scena (\(state.views.count) viste)…")
+        let total = state.views.count
+        step("views")
+        updateStep("views", counter: "\(state.next + 1) di \(total)",
+                   fraction: Double(state.next) / Double(max(total, 1)),
+                   expected: Self.worldEstimate(views: total))
         let control = worldControl
-        defer {
-            isWorking = false
-            phaseStart = nil
-            worldProgress = nil
-            nightMode = false
-            UIApplication.shared.isIdleTimerDisabled = false
-        }
-        do {
-            let (meta, summary) = try await Task.detached(priority: .userInitiated) { [weak self] in
-                let builder = try WorldBuilder(state: state)
-                let meta = try builder.run(progress: { progress in
-                    Task { @MainActor in
-                        self?.worldProgress = progress
-                        self?.status = "Vista \(progress.view)/\(progress.total) — \(progress.phase.rawValue)…"
-                    }
-                }, pause: { control.pause }, cancel: { control.cancel })
-                return (meta, builder.summary(totalSplats: meta.splatCount))
-            }.value
-            WorldBuilder.discardPending()
-            worldPending = nil
-            scenes = SceneStore.list()
-            status = summary
-            open(meta)
-        } catch {
-            lastError = error.localizedDescription
-            status = "Crea mondo interrotto: puoi riprenderlo o scartarlo."
-            worldPending = WorldBuilder.pending()
-        }
+        let (meta, summary) = try await Task.detached(priority: .userInitiated) { [weak self] in
+            let builder = try WorldBuilder(state: state)
+            let meta = try builder.run(progress: { progress in
+                Task { @MainActor in
+                    guard let self else { return }
+                    self.worldProgress = progress
+                    self.updateStep("views", counter: "\(progress.view) di \(progress.total) · \(progress.phase.rawValue)",
+                                    fraction: Double(progress.view - 1) / Double(max(progress.total, 1)),
+                                    expected: Double(progress.total) * progress.secondsPerView)
+                }
+            }, pause: { control.pause }, cancel: { control.cancel })
+            return (meta, builder.summary(totalSplats: meta.splatCount))
+        }.value
+        WorldBuilder.discardPending()
+        worldPending = nil
+        finishJob(meta, detail: summary)
     }
 
     func discardWorld() {
@@ -357,167 +637,147 @@ final class AppModel: ObservableObject {
         return text
     }
 
-    /// Fase 1: foto -> SHARP -> splat -> salvataggio -> visore.
-    /// - Parameter keepFraction: frazione di splat da tenere (meno splat = più fluido).
-    func process(_ item: PhotosPickerItem, keepFraction: Double, compute: ComputeChoice) async {
-        guard let device else { lastError = "Metal non disponibile."; return }
-        isWorking = true
-        lastError = nil
-        // Schermo sempre acceso durante il lavoro: se si blocca, iOS sospende l'app e il calcolo.
-        UIApplication.shared.isIdleTimerDisabled = true
-        defer {
-            isWorking = false
-            phaseStart = nil
-            UIApplication.shared.isIdleTimerDisabled = false
-        }
+    // MARK: - Cattura e importazione
 
+    /// Scatti della cattura ambiente -> profondità (Depth Anything + LiDAR) -> una sola scena.
+    func processCapture(_ frames: [CapturedFrame]) async {
+        guard let device, !isWorking else { return }
+        let detail = defaults.integer(forKey: "captureDetail")
+        let maxSplats = detail > 0 ? detail : 4_000_000
+        let name = Self.dateName("Ambiente")
+        let total = frames.count
+        begin("Unisco gli scatti", subtitle: "\(name) · \(total) scatti", preview: nil,
+              steps: [("model", "Carico il modello di profondità", 3), ("fuse", "Unisco gli scatti", Double(total) * 2),
+                      ("save", "Salvo la scena", 2)])
         do {
-            setPhase("Carico la foto…")
-            guard let data = try await item.loadTransferable(type: Data.self) else {
-                throw SpatialPhotoError.cannotOpen
+            step("model")
+            if depthModel == nil {
+                depthModel = try? await Task.detached(priority: .userInitiated) { try DepthModel.load() }.value
             }
-            let photo = try await Task.detached(priority: .userInitiated) {
-                try SpatialPhotoLoader.load(data: data)
-            }.value
-
-            let kind: String
-            if photo.isSpatial {
-                let baseline = photo.baselineMeters.map { String(format: "%.1f mm", $0 * 1000) } ?? "n/d"
-                kind = "Foto spaziale (baseline \(baseline))."
-            } else {
-                kind = "Foto normale."
-            }
-
-            var loadSeconds: Double?
-            if sharp == nil || sharpCompute != compute {
-                sharp = nil  // libera la memoria del modello caricato con l'altra scelta
-                sharpCompute = nil
-                setPhase("\(kind) 1/3 Preparo il modello (solo la prima volta)…")
-                let url = try await SharpModel.compiledModelURL()
-                setPhase("\(kind) 2/3 Carico il modello (\(compute.label))…" + lastTimeHint("load", compute))
-                let loadStart = Date()
-                sharp = try await SharpModel.load(from: url, compute: compute)
-                sharpCompute = compute
-                loadSeconds = Date().timeIntervalSince(loadStart)
-                saveTime(loadSeconds!, "load", compute)
-            }
-            guard let model = sharp else { throw SharpError.modelMissing }
-
-            setPhase("3/3 Ricostruisco la scena in 3D (\(compute.label))…" + lastTimeHint("run", compute))
+            let model = depthModel
+            step("fuse")
+            updateStep("fuse", counter: "0 di \(total)", fraction: 0)
             let start = Date()
-            let settings = GaussianConversion.Settings(keepFraction: Float(keepFraction),
-                                                       worldScale: ViewerSettings().worldScale)
-            let buffer = try await Task.detached(priority: .userInitiated) {
-                let output = try model.predict(image: photo.image, focalLengthPixels: photo.focalLengthPixels)
-                return try GaussianConversion.makeSplatBuffer(from: output,
-                                                              imageWidth: photo.image.width,
-                                                              imageHeight: photo.image.height,
-                                                              focalLengthPixels: photo.focalLengthPixels,
-                                                              settings: settings,
-                                                              device: device)
+            let settings = SceneFusion.Settings(maxSplats: maxSplats, worldScale: ViewerSettings().worldScale)
+            let result = try await Task.detached(priority: .userInitiated) {
+                try SceneFusion.fuse(frames: frames, depthModel: model, settings: settings, device: device) { done in
+                    Task { @MainActor [weak self] in
+                        self?.updateStep("fuse", counter: "\(done) di \(total)", fraction: Double(done) / Double(max(total, 1)))
+                    }
+                }
             }.value
-            let seconds = Date().timeIntervalSince(start)
-            saveTime(seconds, "run", compute)
-
-            let formatter = DateFormatter()
-            formatter.dateStyle = .short
-            formatter.timeStyle = .short
-            let meta = SavedScene(id: UUID(),
-                                  name: "Scena \(formatter.string(from: Date()))",
-                                  date: Date(),
-                                  splatCount: buffer.count,
-                                  isSpatial: photo.isSpatial,
-                                  baselineMeters: photo.baselineMeters)
-            try SceneStore.save(buffer, meta: meta)
-            scenes = SceneStore.list()
-
-            status = String(format: "Fatto (%@) in %.0f s: %ld splat.", compute.label, seconds, buffer.count)
-            if let loadSeconds {
-                status += String(format: " Modello caricato in %.0f s.", loadSeconds)
-            }
-            activeScene = LoadedScene(name: meta.name, splats: buffer)
+            if cancelRequested { throw Cancelled() }
+            step("save")
+            let fog = Self.fogColor(of: result.buffer)
+            let meta = SavedScene(id: UUID(), name: name, date: Date(), splatCount: result.buffer.count,
+                                  isSpatial: false, baselineMeters: nil, fogColor: [fog.x, fog.y, fog.z],
+                                  source: SavedScene.Kind.capture.rawValue)
+            try SceneStore.save(result.buffer, meta: meta)
+            finishJob(meta, detail: String(format: "Ambiente pronto in %.0f s: %ld splat da %ld scatti su %ld%@.",
+                                           Date().timeIntervalSince(start), result.buffer.count, result.usedFrames,
+                                           total, model == nil ? " (solo LiDAR)" : ""))
+        } catch is Cancelled {
+            job = nil
+            endWork()
         } catch {
-            lastError = error.localizedDescription
-            status = "Errore durante: \(status)"
+            failJob(error)
         }
     }
 
-    /// Importa una scena già pronta (PLY/SPZ/.splat) creata da un'altra app e la apre nel visore.
-    func importFile(_ url: URL, keepFraction: Double, flipFromOpenCV: Bool) async {
-        guard let device else { lastError = "Metal non disponibile."; return }
-        isWorking = true
-        lastError = nil
-        defer {
-            isWorking = false
-            phaseStart = nil
-        }
+    /// Importa una scena già pronta (PLY/SPZ/.splat) creata da un'altra app.
+    func importFile(_ url: URL) async {
+        guard let device, !isWorking else { return }
+        let flip = defaults.object(forKey: "importFlip") as? Bool ?? true
+        begin("Importo la scena", subtitle: url.lastPathComponent, preview: nil,
+              steps: [("import", "Leggo il file", 5), ("save", "Salvo la scena", 2)])
         let access = url.startAccessingSecurityScopedResource()
         defer { if access { url.stopAccessingSecurityScopedResource() } }
-
         do {
-            setPhase("Importo \(url.lastPathComponent)…")
+            step("import")
             // Copia locale: i file di iCloud o di altre app possono non restare leggibili durante il caricamento.
             let local = FileManager.default.temporaryDirectory
                 .appendingPathComponent(UUID().uuidString)
                 .appendingPathExtension(url.pathExtension)
             try FileManager.default.copyItem(at: url, to: local)
             defer { try? FileManager.default.removeItem(at: local) }
-
             let settings = SplatImporter.Settings(keepFraction: Float(keepFraction),
                                                   worldScale: ViewerSettings().worldScale,
-                                                  flipFromOpenCV: flipFromOpenCV)
+                                                  flipFromOpenCV: flip)
             let start = Date()
             let result = try await Task.detached(priority: .userInitiated) {
                 try await SplatImporter.load(url: local, settings: settings, device: device)
             }.value
-            let seconds = Date().timeIntervalSince(start)
-
-            let meta = SavedScene(id: UUID(),
-                                  name: url.deletingPathExtension().lastPathComponent,
-                                  date: Date(),
-                                  splatCount: result.buffer.count,
-                                  isSpatial: false,
-                                  baselineMeters: nil)
+            step("save")
+            let fog = Self.fogColor(of: result.buffer)
+            let meta = SavedScene(id: UUID(), name: url.deletingPathExtension().lastPathComponent, date: Date(),
+                                  splatCount: result.buffer.count, isSpatial: false, baselineMeters: nil,
+                                  fogColor: [fog.x, fog.y, fog.z], source: SavedScene.Kind.imported.rawValue)
             try SceneStore.save(result.buffer, meta: meta)
-            scenes = SceneStore.list()
-
-            status = String(format: "Importata in %.0f s: %ld splat%@.", seconds, result.buffer.count,
-                            result.isSharp ? " (file SHARP)" : "")
-            activeScene = LoadedScene(name: meta.name, splats: result.buffer)
+            finishJob(meta, detail: String(format: "Importata in %.0f s: %ld splat%@.", Date().timeIntervalSince(start),
+                                           result.buffer.count, result.isSharp ? " (file SHARP)" : ""))
         } catch {
-            lastError = error.localizedDescription
-            status = "Importazione non riuscita."
+            failJob(error)
         }
     }
 
-    private func setPhase(_ text: String) {
-        status = text
-        phaseStart = Date()
+    /// Colore di nebbia dagli splat (scene senza foto): media dei colori schiarita a metà verso il bianco.
+    static func fogColor(of buffer: MetalBuffer<EncodedSplatPoint>) -> SIMD3<Float> {
+        let count = buffer.count
+        guard count > 0 else { return SIMD3(repeating: 0.8) }
+        let step = max(1, count / 100_000)
+        var sum = SIMD3<Double>.zero
+        var n = 0.0
+        var i = 0
+        let c0 = SplatPoint.Color.SH_C0
+        while i < count {
+            let c = simd_clamp(buffer.values[i].sh0 * c0 + 0.5, SIMD3(repeating: 0), SIMD3(repeating: 1))
+            sum += SIMD3<Double>(Double(c.x), Double(c.y), Double(c.z))
+            n += 1
+            i += step
+        }
+        let mean = SIMD3<Float>(Float(sum.x / n), Float(sum.y / n), Float(sum.z / n))
+        return 0.5 * mean + 0.5
     }
 
-    // Tempi misurati l'ultima volta, per fase e processore: Core ML non dà una percentuale vera.
-    private func saveTime(_ seconds: Double, _ phase: String, _ compute: ComputeChoice) {
-        UserDefaults.standard.set(seconds, forKey: "lastTime.\(phase).\(compute.rawValue)")
-    }
-
-    private func lastTimeHint(_ phase: String, _ compute: ComputeChoice) -> String {
-        let seconds = UserDefaults.standard.double(forKey: "lastTime.\(phase).\(compute.rawValue)")
-        return seconds > 0 ? String(format: " L'ultima volta: %.0f s.", seconds) : ""
-    }
+    // MARK: - Scene
 
     func open(_ scene: SavedScene) {
         guard let device else { return }
         do {
-            let buffer = try SceneStore.load(scene, device: device)
-            var fog: StereoRenderer.Fog?
-            if let c = scene.fogColor, c.count == 3 {
-                fog = StereoRenderer.Fog(color: SIMD3(c[0], c[1], c[2]), distance: scene.fogDistance)
+            let layers = try SceneStore.loadLayers(scene, device: device)
+            var meta = scene
+            // v16: mai nero: anche le scene senza colore di nebbia (catture, importazioni, v14) ne hanno uno.
+            if meta.fogColor?.count != 3 {
+                let fog = Self.fogColor(of: layers.known)
+                meta.fogColor = [fog.x, fog.y, fog.z]
+                SceneStore.update(meta)
             }
-            activeScene = LoadedScene(name: scene.name, splats: buffer, fog: fog,
-                                      zone: scene.isWorld == true ? SceneStore.loadZone(scene.id) : nil)
+            let c = meta.fogColor ?? [0.8, 0.8, 0.8]
+            let fog = StereoRenderer.Fog(color: SIMD3(c[0], c[1], c[2]), distance: meta.fogDistance)
+            var snapshot: ((CGImage) -> Void)?
+            if !SceneStore.hasThumbnail(scene.id) {
+                let id = scene.id
+                snapshot = { [weak self] image in
+                    SceneStore.saveThumbnail(image, for: id)
+                    self?.scenes = SceneStore.list()
+                }
+            }
+            activeScene = LoadedScene(name: scene.name, splats: layers.known, fog: fog,
+                                      zone: scene.isWorld == true ? SceneStore.loadZone(scene.id) : nil,
+                                      generated: layers.generated, far: layers.far, onSnapshot: snapshot)
+            scenes = SceneStore.list()
         } catch {
             lastError = error.localizedDescription
         }
+    }
+
+    func rename(_ scene: SavedScene, to name: String) {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        var meta = scene
+        meta.name = trimmed
+        SceneStore.update(meta)
+        scenes = SceneStore.list()
     }
 
     func delete(_ scene: SavedScene) {

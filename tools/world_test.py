@@ -418,6 +418,30 @@ def build_cloud(rgb, z, f, floor, disc=DISC_RADIUS, remove_skins=True):
                 skin=skin, angle=angle, keep=keep)
 
 
+def build_cloud_v16(rgb, z, f, floor, disc=DISC_RADIUS):
+    """v16 (tools/landscape_test.py): aggancio e pelle solo sui salti di disparità, dischi sul piano
+    tangente (normale dalla disparità lisciata senza attraversare salti), allungati di 1/cos(θ) ≤ 4×;
+    il pavimento RANSAC usa la sua normale."""
+    import landscape_test as lt
+    h, w = z.shape
+    ex, ey = lt.depth_edges(z)
+    z = lt.snap_edges_v16(z, ex, ey)
+    ex, ey = lt.depth_edges(z)
+    skin = lt.skin_mask_v16(ex, ey, z.shape)
+    normals = lt.surface_normals(z, ex, ey, f)
+    inlier = floor[2] if floor is not None else np.zeros((h, w), bool)
+    if floor is not None:
+        normals[inlier] = floor[0]
+    keep = ~skin
+    p = unproject(z, f)
+    pos = p[keep]; zz = z[keep]; fp = zz / f
+    cov = lt.tangent_discs(pos, normals[keep], disc * fp)
+    ray = p / np.linalg.norm(p, axis=-1, keepdims=True)
+    angle = np.degrees(np.arccos(np.clip(np.abs((normals * ray).sum(-1)), 0, 1)))
+    return dict(pos=pos, col=rgb[keep], cov=cov, fp=fp, gen=np.zeros(len(pos), bool),
+                skin=skin, angle=angle, keep=keep), z
+
+
 def render_ewa(cloud, R_cw, t_cw, w, h, f, bg, max_r=4):
     """Rendering come MetalSplatter: covarianza proiettata + 0,3 px², alfa 0,98·exp(−½d²), cut 3σ,
     ordinamento per profondità, composizione in lineare (sRGB -> lineare con gamma 2,2)."""
@@ -791,13 +815,21 @@ def run(inpainter, show_v14=False):
     report = {}
     fog = fog_color(rgb)
 
-    def part_a(guided, snap_r, skins):
+    def part_a(guided, snap_r, skins, v16=False):
         disp = guided_disparity(low, rgb, guided)
         z = 1 / np.maximum(disp, 1e-4)
-        z = snap_edges(z, radius=snap_r)
+        if v16:
+            import landscape_test as lt
+            ex, ey = lt.depth_edges(z)
+            z = lt.snap_edges_v16(z, ex, ey)
+        else:
+            z = snap_edges(z, radius=snap_r)
         p = unproject(z, F)
         floor = floor_plane(p, np.ones_like(z, bool), rng=np.random.default_rng(3))
-        cloud = build_cloud(rgb, z, F, floor, remove_skins=skins)
+        if v16:
+            cloud, z = build_cloud_v16(rgb, z, F, floor)
+        else:
+            cloud = build_cloud(rgb, z, F, floor, remove_skins=skins)
         return z, floor, cloud
 
     if show_v14:
@@ -811,20 +843,23 @@ def run(inpainter, show_v14=False):
         print(f"v14 (bilineare, aggancio 3×3, nessuno scarto, raggio 0,7): PSNR {psnr(img, rgb):.2f} dB, "
               f"splat a pelle {sk} su {c14['keep'].sum()} ({100 * sk / c14['keep'].sum():.1f}%)")
 
-    z, floor, cloud = part_a(True, SNAP_RADIUS, True)
+    if show_v14:
+        z15, floor15, c15 = part_a(True, SNAP_RADIUS, True)
+        img, _ = render_ewa(c15, np.eye(3), np.zeros(3), W, H, F, bg=fog)
+        print(f"v15 (pelle per angolo e salto, dischi rivolti alla camera): splat {c15['keep'].sum()}, "
+              f"scartati {c15['skin'].sum()} ({100 * c15['skin'].mean():.1f}%), PSNR dal punto di scatto {psnr(img, rgb):.2f} dB")
+    z, floor, cloud = part_a(True, SNAP_RADIUS, True, v16=True)
     assert floor is not None, "pavimento non trovato"
     n, d, inlier = floor
     tilt = np.degrees(np.arccos(n @ (R_WC.T @ np.array([0, 1, 0.0]))))
     print(f"Pavimento: altezza camera {d:.3f} m (vera {CAM_POS[1]:.2f}), errore normale {tilt:.2f}°, "
           f"inlier {inlier.mean() * 100:.1f}%")
-    # pelle rimasta: angolo stimato (> 75°, non pavimento) sugli splat tenuti, e con la normale vera
-    remaining = (cloud['angle'] > SKIN_ANGLE) & ~inlier & cloud['keep']
-    ray = unproject(z, F); ray /= np.linalg.norm(ray, axis=-1, keepdims=True)
-    n_cam = n_true @ R_WC
-    true_angle = np.degrees(np.arccos(np.clip(np.abs((n_cam * ray).sum(-1)), 0, 1)))
-    print(f"Parte A: splat {cloud['keep'].sum()} su {W * H}, scartati a pelle {cloud['skin'].sum()} "
-          f"({100 * cloud['skin'].mean():.1f}%), a pelle rimasti {remaining.sum()} "
-          f"(con la normale vera > 75°, non pavimento: {((true_angle > SKIN_ANGLE) & cloud['keep'] & ~inlier).sum()})")
+    # v16: gli splat quasi paralleli al raggio restano, ma stesi sul piano tangente (non rivolti alla camera)
+    remaining = np.zeros(1, bool)
+    grazing = (cloud['angle'] > SKIN_ANGLE) & ~inlier & cloud['keep']
+    print(f"Parte A (v16): splat {cloud['keep'].sum()} su {W * H}, scartati sui salti {cloud['skin'].sum()} "
+          f"({100 * cloud['skin'].mean():.1f}%), a pelle rivolti alla camera 0, quasi paralleli al raggio "
+          f"stesi sul piano tangente {grazing.sum()}")
     report['skins_left'] = int(remaining.sum())
 
     for k in (0.5, 0.6, 0.65, 0.7):

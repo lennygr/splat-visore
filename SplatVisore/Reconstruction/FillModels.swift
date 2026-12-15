@@ -3,6 +3,8 @@ import Foundation
 
 /// Con cosa ridipingere le zone nascoste dietro gli oggetti.
 enum FillMethod: String, CaseIterable, Identifiable {
+    /// v16: Moebius se scaricato (FillModels passa a LaMa se la memoria non basta), altrimenti LaMa.
+    case auto
     case lama
     case moebius
 
@@ -10,9 +12,16 @@ enum FillMethod: String, CaseIterable, Identifiable {
 
     var label: String {
         switch self {
+        case .auto: return "Automatico"
         case .lama: return "LaMa"
         case .moebius: return "Moebius"
         }
+    }
+
+    /// Metodo effettivo per FillModels.
+    func resolved(variant: MoebiusVariant) -> FillMethod {
+        guard self == .auto else { return self }
+        return variant.isInstalled ? .moebius : .lama
     }
 }
 
